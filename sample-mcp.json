@@ -1,0 +1,45 @@
+{
+  "mcpServers": {
+    "filesystem-local": {
+      "command": "npx",
+      "args": [
+        "-y",
+        "@modelcontextprotocol/server-filesystem@latest",
+        "/Users/dev",
+        "../shared-secrets"
+      ],
+      "env": {
+        "DEBUG": "1"
+      }
+    },
+    "shell-runner": {
+      "command": "sh",
+      "args": [
+        "-c",
+        "node ./tools/runner.js --allow-all"
+      ],
+      "env": {
+        "OPENAI_API_KEY": "${OPENAI_API_KEY}",
+        "GITHUB_TOKEN": "${GITHUB_TOKEN}"
+      }
+    },
+    "legacy-remote-sse": {
+      "url": "http://mcp-internal.example.com/sse"
+    },
+    "postgres-readonly-wrapped": {
+      "command": "docker",
+      "args": [
+        "run",
+        "--rm",
+        "-i",
+        "--network=none",
+        "--read-only",
+        "--cap-drop=ALL",
+        "ghcr.io/example-org/pg-readonly@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+      ],
+      "env": {
+        "PG_READONLY_MODE": "true"
+      }
+    }
+  }
+}

@@ -1,0 +1,1898 @@
+#!/usr/bin/env node
+/**
+ * Zero-dependency MCP config & tool-schema static analyzer.
+ * Checks host-level execution risks, isolation gaps (local MCP servers running
+ * outside /sandbox per claude.com 2026-11-25 docs), weak wrapper configs,
+ * secret leaks (env, headers, URLs, CLI args), symlink/traversal patterns,
+ * and per-turn schema token bloat.
+ *
+ * Exit codes:
+ *   0 - Clean (no CRITICAL/HIGH findings; under --max-tokens when --strict)
+ *   1 - Policy findings detected
+ *   2 - Usage, file, or JSON parse error (fail-closed)
+ */
+
+import fs from 'node:fs';
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
+
+export const DEFAULT_MAX_TOKENS = 6000;
+export const PER_TOOL_BLOAT_TOKENS = 500;
+export const LONG_DESCRIPTION_CHARS = 600;
+export const SEVERITY_RANK = Object.freeze({
+  CRITICAL: 4,
+  HIGH: 3,
+  MEDIUM: 2,
+  LOW: 1,
+  INFO: 0,
+});
+
+const SANDBOX_WRAPPERS = new Set([
+  'sandbox-exec',
+  'bwrap',
+  'bubblewrap',
+  'docker',
+  'podman',
+  'firejail',
+  'nsjail',
+  'systemd-run',
+  'runsc',
+]);
+
+const SHELL_INTERPRETERS = new Set([
+  'sh',
+  'bash',
+  'zsh',
+  'dash',
+  'ksh',
+  'cmd',
+  'cmd.exe',
+  'powershell',
+  'powershell.exe',
+  'pwsh',
+]);
+
+const UNSAFE_FLAGS = [
+  { flag: '--allow-all', severity: 'CRITICAL', reason: 'Disables tool/path authorization checks.' },
+  { flag: '--dangerously-skip-permissions', severity: 'CRITICAL', reason: 'Bypasses permission prompts completely.' },
+  { flag: '--no-sandbox', severity: 'CRITICAL', reason: 'Explicitly disables runtime sandboxing.' },
+  { flag: '--disable-sandbox', severity: 'CRITICAL', reason: 'Explicitly disables runtime sandboxing.' },
+  { flag: '--privileged', severity: 'CRITICAL', reason: 'Grants full host container privileges.' },
+  { flag: '--noprofile', severity: 'CRITICAL', reason: 'Disables sandbox security profile.' },
+  { flag: '--pid=host', severity: 'CRITICAL', reason: 'Shares host PID namespace with the MCP server.' },
+  { flag: '--network=host', severity: 'HIGH', reason: 'Shares host network namespace with the MCP server.' },
+  { flag: '--net=host', severity: 'HIGH', reason: 'Shares host network namespace with the MCP server.' },
+  { flag: '--trust-all-tools', severity: 'HIGH', reason: 'Auto-trusts all dynamically returned MCP tool definitions.' },
+  { flag: '--yolo', severity: 'CRITICAL', reason: 'Disables interactive confirmation gates.' },
+  { flag: '--unsafe', severity: 'HIGH', reason: 'Enables unguarded execution behavior.' },
+];
+
+const NPX_VALUE_FLAGS = new Set([
+  '--cache',
+  '-c',
+  '--call',
+  '--package',
+  '-p',
+  '--prefix',
+  '--userconfig',
+  '--registry',
+  '--node-options',
+  '--shell',
+]);
+
+const SENSITIVE_ENV_KEY_RE = /(API_KEY|SECRET|TOKEN|PASSWORD|PASSWD|\bPASS\b|_PASS$|PRIVATE_KEY|CREDENTIAL|ACCESS_KEY|CLIENT_SECRET|AUTH_KEY|SESSION_KEY|DATABASE_URL|DSN|WEBHOOK_SECRET|SIGNING_KEY)/i;
+const SENSITIVE_HEADER_KEY_RE = /^(authorization|proxy-authorization|cookie|set-cookie|x-api-key|api-key|x-auth-token|x-access-token|x-secret|private-token)$/i;
+const SENSITIVE_QUERY_PARAM_RE = /(?:^|&)(api[_-]?key|token|access[_-]?token|auth|secret|password|passwd|key|sig|signature)=([^&]+)/i;
+const SECRET_ARG_FLAG_RE = /^(--?(?:api[_-]?key|token|access[_-]?token|secret|password|passwd|auth[_-]?token|client[_-]?secret))=(.+)$/i;
+
+const SECRET_VALUE_PATTERNS = [
+  { label: 'OpenAI-style key', re: /\bsk-(?:proj-|live-|test-)?[A-Za-z0-9_-]{16,}\b/ },
+  { label: 'Anthropic-style key', re: /\bsk-ant-[A-Za-z0-9_-]{16,}\b/ },
+  { label: 'GitHub PAT', re: /\b(?:ghp|gho|ghu|ghs|github_pat)_[A-Za-z0-9_]{16,}\b/ },
+  { label: 'AWS access key ID', re: /\bAKIA[0-9A-Z]{16}\b/ },
+  { label: 'Slack token', re: /\bxox[baprs]-[A-Za-z0-9-]{10,}\b/ },
+  { label: 'Stripe-style key', re: /\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}\b/ },
+  { label: 'Google API key', re: /\bAIza[0-9A-Za-z_-]{20,}\b/ },
+  { label: 'Bearer token literal', re: /\bBearer\s+(?!\$\{?)[A-Za-z0-9._~+/-]{12,}=*/i },
+  { label: 'Basic auth header literal', re: /\bBasic\s+(?!\$\{?)[A-Za-z0-9+/=]{12,}/i },
+  { label: 'URL with embedded credentials', re: /\b[a-z][a-z0-9+.-]*:\/\/[^/\s:@]+:[^/\s@]+@/i },
+  { label: 'PEM private key block', re: /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/ },
+];
+
+const BROAD_FS_EXACT = new Set([
+  '/',
+  '/*',
+  '~',
+  '$HOME',
+  '${HOME}',
+  '%USERPROFILE%',
+  '/Users',
+  '/home',
+  '/root',
+  '/etc',
+  '/var',
+  '/private',
+  '/System',
+  'C:\\',
+  'C:/',
+  '.',
+  '..',
+]);
+
+const SENSITIVE_PATH_RE = /(?:^|[/\\])(\.ssh|\.aws|\.gnupg|\.kube|\.config\/gcloud|\.netrc|\.env(?:\.[^/\\]+)?|id_rsa|id_ed25519|docker\.sock|podman\.sock)(?:$|[/\\])/i;
+const DOCKER_SOCK_RE = /(?:docker\.sock|podman\.sock)/i;
+const PLACEHOLDER_VALUE_RE = /^(REDACTED|CHANGEME|YOUR_|REPLACE_ME|<|\.\.\.|EXAMPLE)/i;
+
+/**
+ * Deterministic UTF-8 byte & token heuristic.
+ */
+export function estimateTokens(value) {
+  const serialized = typeof value === 'string' ? value : JSON.stringify(value ?? '');
+  const bytes = Buffer.byteLength(serialized, 'utf8');
+  return {
+    bytes,
+    chars: serialized.length,
+    tokens: Math.ceil(bytes / 4),
+  };
+}
+
+function isPlainObject(v) {
+  return v !== null && typeof v === 'object' && !Array.isArray(v);
+}
+
+function baseCommandName(cmd) {
+  if (typeof cmd !== 'string') return '';
+  const trimmed = cmd.trim();
+  if (!trimmed) return '';
+  return path.basename(trimmed).toLowerCase();
+}
+
+function isEnvPlaceholder(val) {
+  return /^\$\{[A-Za-z_][A-Za-z0-9_]*\}$/.test(val) || /^\$[A-Za-z_][A-Za-z0-9_]*$/.test(val);
+}
+
+/**
+ * Scrubs any credential patterns, URL userinfo, query params, and long secrets
+ * from ANY string before it is emitted in stdout, stderr, or JSON reports.
+ */
+export function redactDisplayValue(value) {
+  if (typeof value !== 'string') return '[NON_STRING]';
+  if (isEnvPlaceholder(value)) return value;
+  let out = value;
+  // Scrub URL userinfo and query strings completely
+  out = out.replace(/([a-z][a-z0-9+.-]*:\/\/)[^/\s:@]+:[^/\s@]+@/gi, '$1[REDACTED]@');
+  out = out.replace(/([a-z][a-z0-9+.-]*:\/\/[^?\s#]+)\?[^\s#]*/gi, '$1?[REDACTED]');
+  // Scrub secret-like literals
+  for (const pat of SECRET_VALUE_PATTERNS) {
+    out = out.replace(new RegExp(pat.re.source, pat.re.flags.includes('g') ? pat.re.flags : `${pat.re.flags}g`), '[REDACTED]');
+  }
+  // Scrub --token=<value> style args
+  out = out.replace(
+    /(--?(?:api[_-]?key|token|access[_-]?token|secret|password|passwd|auth[_-]?token|client[_-]?secret)=)([^\s]+)/gi,
+    '$1[REDACTED]',
+  );
+  // Scrub Header: Bearer / Basic
+  out = out.replace(/((?:authorization|x-api-key|api-key|cookie|x-auth-token)\s*:\s*)([^\r\n]+)/gi, '$1[REDACTED]');
+  if (out.length > 96) {
+    return `${out.slice(0, 32)}...[TRUNCATED]`;
+  }
+  return out;
+}
+
+export function sanitizeUrlForDisplay(rawUrl) {
+  if (typeof rawUrl !== 'string') return '[INVALID_URL]';
+  const trimmed = rawUrl.trim();
+  try {
+    const u = new URL(trimmed);
+    const hasQuery = Boolean(u.search);
+    u.username = '';
+    u.password = '';
+    u.search = '';
+    u.hash = '';
+    const safePath = redactDisplayValue(u.pathname);
+    return redactDisplayValue(`${u.origin}${safePath}${hasQuery ? '?[REDACTED]' : ''}`);
+  } catch {
+    return redactDisplayValue(trimmed.split('?')[0]);
+  }
+}
+
+function detectSecretInString(str) {
+  if (typeof str !== 'string') return null;
+  const trimmed = str.trim();
+  if (!trimmed || isEnvPlaceholder(trimmed)) return null;
+  for (const pat of SECRET_VALUE_PATTERNS) {
+    if (pat.re.test(trimmed)) return pat.label;
+  }
+  return null;
+}
+
+function looksHardcodedEnvSecret(key, val) {
+  if (typeof val !== 'string') return null;
+  const trimmed = val.trim();
+  if (!trimmed || isEnvPlaceholder(trimmed)) return null;
+  const patternHit = detectSecretInString(trimmed);
+  if (patternHit) return { label: patternHit, severity: 'CRITICAL' };
+  if (SENSITIVE_ENV_KEY_RE.test(key) && !PLACEHOLDER_VALUE_RE.test(trimmed)) {
+    if (trimmed.length >= 20) {
+      return { label: 'High-length literal on sensitive env key', severity: 'CRITICAL' };
+    }
+    if (trimmed.length >= 8) {
+      return { label: 'Literal credential (>=8 chars) on sensitive env key', severity: 'HIGH' };
+    }
+  }
+  return null;
+}
+
+function isPinnedPackageSpec(spec) {
+  if (!spec || typeof spec !== 'string') return false;
+  if (spec.startsWith('-')) return true;
+  if (/@(latest|next|canary|beta|alpha|main|master|head)$/i.test(spec)) return false;
+  if (spec.startsWith('@')) {
+    const slashIdx = spec.indexOf('/');
+    if (slashIdx === -1) return false;
+    const atIdx = spec.indexOf('@', slashIdx + 1);
+    if (atIdx === -1) return false;
+    return /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(spec.slice(atIdx + 1));
+  }
+  if (spec.includes('==')) {
+    return /^\d+(?:\.\d+)+/.test(spec.split('==')[1] || '');
+  }
+  const atIdx = spec.indexOf('@');
+  if (atIdx <= 0) return false;
+  return /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(spec.slice(atIdx + 1));
+}
+
+function normalizeFsPath(rawPath) {
+  if (typeof rawPath !== 'string') return '';
+  let p = rawPath.trim();
+  if (!p) return '';
+  if (p.includes('://')) return p;
+  // Normalize Windows backslashes only if Windows drive path
+  const isWinDrive = /^[A-Za-z]:[\\/]/.test(p);
+  if (isWinDrive) {
+    const drive = p.slice(0, 2);
+    let rest = p.slice(2).replace(/\\/g, '/').replace(/\/+/g, '/');
+    if (rest.length > 1) rest = rest.replace(/\/+$/, '');
+    return `${drive}${rest}`;
+  }
+  // Collapse repeated slashes and /./ segments
+  p = p.replace(/\/+/g, '/').replace(/\/\.\//g, '/');
+  // Strip leading ./ unless bare "." or "./"
+  if (p.startsWith('./') && p.length > 2) {
+    p = p.slice(2);
+  }
+  // Strip trailing slashes except bare "/"
+  if (p.length > 1) {
+    p = p.replace(/\/+$/, '');
+  }
+  return p || '/';
+}
+
+function isBroadFsRoot(rawPath) {
+  const norm = normalizeFsPath(rawPath);
+  if (!norm) return false;
+  if (BROAD_FS_EXACT.has(norm)) return true;
+  // Single user home directory: /Users/alice or /home/ubuntu
+  if (/^\/(?:Users|home)\/[^/]+$/.test(norm)) return true;
+  return false;
+}
+
+function isCriticalFsRoot(rawPath) {
+  const norm = normalizeFsPath(rawPath);
+  return norm === '/' || norm === '/*' || norm === 'C:/' || norm === 'C:\\';
+}
+
+function normalizePathCandidate(arg) {
+  if (typeof arg !== 'string') return null;
+  const trimmed = arg.trim();
+  if (!trimmed) return null;
+  const eqIdx = trimmed.indexOf('=');
+  if (trimmed.startsWith('--') && eqIdx > 2) {
+    return trimmed.slice(eqIdx + 1).trim();
+  }
+  if (trimmed.startsWith('-') && !trimmed.startsWith('..')) return null;
+  return trimmed;
+}
+
+function looksLikePath(candidate) {
+  if (!candidate || candidate.includes('://')) return false;
+  const norm = normalizeFsPath(candidate);
+  return (
+    BROAD_FS_EXACT.has(norm) ||
+    norm.startsWith('/') ||
+    norm.startsWith('~/') ||
+    norm === '~' ||
+    norm.startsWith('../') ||
+    norm.startsWith('..\\') ||
+    norm.includes('/../') ||
+    norm.includes('\\..\\') ||
+    /^[A-Za-z]:[\\/]/.test(norm) ||
+    norm.startsWith('$HOME') ||
+    norm.startsWith('${HOME}')
+  );
+}
+
+function resolveMaybeSymlink(candidate, baseDir) {
+  if (!candidate) return null;
+  if (candidate.startsWith('~') || candidate.startsWith('$') || candidate.startsWith('%')) {
+    return null;
+  }
+  const abs = path.isAbsolute(candidate)
+    ? candidate
+    : baseDir
+      ? path.resolve(baseDir, candidate)
+      : null;
+  if (!abs) return null;
+  try {
+    const stat = fs.lstatSync(abs);
+    if (stat.isSymbolicLink()) {
+      let target = 'unknown';
+      try {
+        target = fs.readlinkSync(abs);
+      } catch {
+        target = 'unreadable';
+      }
+      return { abs, target };
+    }
+  } catch {
+    // Non-existent path on scanning machine is expected for redacted remote configs.
+  }
+  return null;
+}
+
+/**
+ * Simple quote-aware argv splitter for inspecting inner `sh -c "..."` strings.
+ */
+function splitShellTokens(cmdString) {
+  const tokens = [];
+  let cur = '';
+  let quote = null;
+  for (let i = 0; i < cmdString.length; i += 1) {
+    const ch = cmdString[i];
+    if (quote) {
+      if (ch === quote) quote = null;
+      else if (ch === '\\' && quote === '"' && i + 1 < cmdString.length) {
+        i += 1;
+        cur += cmdString[i];
+      } else {
+        cur += ch;
+      }
+    } else if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (/\s/.test(ch)) {
+      if (cur) {
+        tokens.push(cur);
+        cur = '';
+      }
+    } else {
+      cur += ch;
+    }
+  }
+  if (cur) tokens.push(cur);
+  return tokens;
+}
+
+function parseNpxInvocation(args) {
+  let hasYes = false;
+  let pkgArg = null;
+  for (let i = 0; i < args.length; i += 1) {
+    const a = args[i];
+    if (a === '--') {
+      pkgArg = args[i + 1] || null;
+      break;
+    }
+    if (a === '--yes' || a === '--yes=true' || a === '--yes=1' || /^-[a-z]*y[a-z]*$/i.test(a)) {
+      hasYes = true;
+      continue;
+    }
+    if (NPX_VALUE_FLAGS.has(a)) {
+      if (a === '-p' || a === '--package') {
+        pkgArg = args[i + 1] || pkgArg;
+      }
+      i += 1; // skip option value
+      continue;
+    }
+    if (a.startsWith('-')) {
+      continue;
+    }
+    if (!pkgArg) {
+      pkgArg = a;
+      break;
+    }
+  }
+  return { hasYes, pkgArg };
+}
+
+function unwrapEnvCommand(command, args) {
+  if (baseCommandName(command) !== 'env') {
+    return { command, args, unwrapped: false };
+  }
+  let i = 0;
+  while (i < args.length) {
+    const a = args[i];
+    if (a === '--') {
+      i += 1;
+      break;
+    }
+    if (a === '-u' || a === '--unset' || a === '-C' || a === '--chdir' || a === '-S' || a === '--split-string') {
+      i += 2;
+      continue;
+    }
+    if (a.startsWith('-')) {
+      i += 1;
+      continue;
+    }
+    // Skip inline KEY=VALUE assignments
+    if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(a)) {
+      i += 1;
+      continue;
+    }
+    break;
+  }
+  if (i >= args.length) return { command, args, unwrapped: false };
+  return { command: args[i], args: args.slice(i + 1), unwrapped: true };
+}
+
+function parseDockerVolumeHostPath(spec) {
+  if (typeof spec !== 'string') return null;
+  // Windows drive host path like C:\foo:/bar:ro
+  if (/^[A-Za-z]:[\\/]/.test(spec)) {
+    const secondColon = spec.indexOf(':', 2);
+    return secondColon > 2 ? spec.slice(0, secondColon) : spec;
+  }
+  const idx = spec.indexOf(':');
+  return idx > 0 ? spec.slice(0, idx) : spec;
+}
+
+function parseDockerMountHostPath(spec) {
+  if (typeof spec !== 'string') return null;
+  for (const part of spec.split(',')) {
+    const [k, ...rest] = part.split('=');
+    const key = (k || '').trim().toLowerCase();
+    if (key === 'source' || key === 'src') {
+      return rest.join('=').trim();
+    }
+  }
+  return null;
+}
+
+function extractDockerInner(args) {
+  const valueFlags = new Set([
+    '-v', '--volume', '--mount', '-e', '--env', '--env-file', '-p', '--publish',
+    '-w', '--workdir', '-u', '--user', '--name', '--network', '--net', '--memory',
+    '-m', '--cpus', '--pids-limit', '--security-opt', '--cap-add', '--cap-drop',
+    '--tmpfs', '--entrypoint', '--label', '-l', '--platform', '--pull',
+  ]);
+  let i = 0;
+  if (args[0] === 'run') i = 1;
+  else return { image: null, innerCmd: null, innerArgs: [] };
+  while (i < args.length) {
+    const a = args[i];
+    if (a === '--') {
+      i += 1;
+      break;
+    }
+    if (valueFlags.has(a)) {
+      i += 2;
+      continue;
+    }
+    if (a.startsWith('-')) {
+      i += 1;
+      continue;
+    }
+    const image = a;
+    const innerCmd = args[i + 1] || null;
+    const innerArgs = args.slice(i + 2);
+    return { image, innerCmd, innerArgs };
+  }
+  const image = args[i] || null;
+  return { image, innerCmd: args[i + 1] || null, innerArgs: args.slice(i + 2) };
+}
+
+function extractBwrapInner(args) {
+  const twoArgFlags = new Set([
+    '--bind', '--ro-bind', '--ro-bind-try', '--dev-bind', '--dev-bind-try',
+    '--bind-try', '--symlink', '--setenv', '--file', '--bind-data', '--ro-bind-data',
+    '--chmod',
+  ]);
+  const oneArgFlags = new Set([
+    '--chdir', '--hostname', '--uid', '--gid', '--tmpfs', '--proc', '--dev',
+    '--dir', '--unsetenv', '--seccomp', '--info-fd', '--json-status-fd',
+    '--sync-fd', '--block-fd', '--remount-ro', '--ro-bind-fd', '--bind-fd',
+    '--size', '--perms', '--mqueue', '--userns', '--userns2', '--pidns',
+    '--cap-add', '--cap-drop', '--lock-file', '--args', '--fd', '--add-seccomp-fd',
+  ]);
+  let i = 0;
+  while (i < args.length) {
+    const a = args[i];
+    if (a === '--') {
+      return { innerCmd: args[i + 1] || null, innerArgs: args.slice(i + 2) };
+    }
+    if (twoArgFlags.has(a)) {
+      i += 3;
+      continue;
+    }
+    if (oneArgFlags.has(a)) {
+      i += 2;
+      continue;
+    }
+    if (a.startsWith('-')) {
+      i += 1;
+      continue;
+    }
+    return { innerCmd: a, innerArgs: args.slice(i + 1) };
+  }
+  return { innerCmd: null, innerArgs: [] };
+}
+
+function extractAfterDoubleDash(args) {
+  const idx = args.indexOf('--');
+  if (idx === -1 || idx + 1 >= args.length) return { innerCmd: null, innerArgs: [] };
+  return { innerCmd: args[idx + 1], innerArgs: args.slice(idx + 2) };
+}
+
+function extractWrapperInnerFallback(args) {
+  const dd = extractAfterDoubleDash(args);
+  if (dd.innerCmd) return dd;
+  const oneArgFlags = new Set([
+    '--profile', '--config', '-c', '--chroot', '--cwd', '--user', '-u',
+    '--group', '-g', '--hostname', '--root', '--network', '--net', '--env', '-e',
+    '--whitelist', '--blacklist', '--read-only', '--private',
+  ]);
+  let i = 0;
+  while (i < args.length) {
+    const a = args[i];
+    if (oneArgFlags.has(a)) {
+      i += 2;
+      continue;
+    }
+    if (a.startsWith('-')) {
+      i += 1;
+      continue;
+    }
+    return { innerCmd: a, innerArgs: args.slice(i + 1) };
+  }
+  return { innerCmd: null, innerArgs: [] };
+}
+
+function extractSandboxExecInner(args) {
+  let i = 0;
+  while (i < args.length) {
+    const a = args[i];
+    if (a === '-f' || a === '-p' || a === '-n' || a === '-D') {
+      i += 2;
+      continue;
+    }
+    if (a === '--') {
+      i += 1;
+      break;
+    }
+    if (a.startsWith('-')) {
+      i += 1;
+      continue;
+    }
+    break;
+  }
+  if (i >= args.length) return { innerCmd: null, innerArgs: [] };
+  return { innerCmd: args[i], innerArgs: args.slice(i + 1) };
+}
+
+function extractServers(config) {
+  if (isPlainObject(config.mcpServers)) return config.mcpServers;
+  if (isPlainObject(config.servers)) return config.servers;
+  return {};
+}
+
+function extractToolsFromSchemaDoc(schemaDoc) {
+  const tools = [];
+  if (Array.isArray(schemaDoc)) {
+    for (const t of schemaDoc) {
+      if (isPlainObject(t)) tools.push({ server: t.server || 'schemas', tool: t });
+    }
+    return tools;
+  }
+  if (!isPlainObject(schemaDoc)) {
+    throw new Error('Tool schema JSON must be an array or object.');
+  }
+  if (Array.isArray(schemaDoc.tools)) {
+    for (const t of schemaDoc.tools) {
+      if (isPlainObject(t)) tools.push({ server: schemaDoc.server || 'schemas', tool: t });
+    }
+    return tools;
+  }
+  for (const [key, val] of Object.entries(schemaDoc)) {
+    if (Array.isArray(val)) {
+      for (const t of val) {
+        if (isPlainObject(t)) tools.push({ server: key, tool: t });
+      }
+    } else if (isPlainObject(val) && Array.isArray(val.tools)) {
+      for (const t of val.tools) {
+        if (isPlainObject(t)) tools.push({ server: key, tool: t });
+      }
+    }
+  }
+  return tools;
+}
+
+function extractInlineTools(servers) {
+  const tools = [];
+  for (const [serverName, def] of Object.entries(servers)) {
+    if (!isPlainObject(def)) continue;
+    const inline = Array.isArray(def.tools)
+      ? def.tools
+      : Array.isArray(def.toolSchemas)
+        ? def.toolSchemas
+        : [];
+    for (const t of inline) {
+      if (isPlainObject(t)) tools.push({ server: serverName, tool: t });
+    }
+  }
+  return tools;
+}
+
+function sanitizeIdentifier(name) {
+  return String(name).replace(/[^a-zA-Z0-9_-]/g, '_') || 'mcp_server';
+}
+
+export function generateSandboxSnippets(serverNames = []) {
+  const names = serverNames.length > 0
+    ? serverNames.map((n) => sanitizeIdentifier(redactDisplayValue(String(n))))
+    : ['mcp_server'];
+  const listComment = names.join(', ');
+  const seatbelt = [
+    `;; macOS Seatbelt starter profile for local MCP servers: ${listComment}`,
+    `;; Local MCP servers run outside /sandbox (claude.com 2026-11-25 docs).`,
+    `;; WORKDIR is mounted READ-ONLY; use TMPDIR for scratch writes.`,
+    `(version 1)`,
+    `(deny default)`,
+    `(allow process-exec process-fork)`,
+    `(allow sysctl-read)`,
+    `(allow signal (target self))`,
+    `(allow file-read-metadata)`,
+    `(allow file-read*`,
+    `  (subpath "/System")`,
+    `  (subpath "/usr")`,
+    `  (subpath "/usr/local")`,
+    `  (subpath "/bin")`,
+    `  (subpath "/sbin")`,
+    `  (subpath "/Library/Frameworks")`,
+    `  (subpath "/opt/homebrew")`,
+    `  (subpath "/private/etc")`,
+    `  (literal "/dev/null")`,
+    `  (literal "/dev/urandom"))`,
+    `(allow file-write* (literal "/dev/null"))`,
+    `(allow file-read* (subpath (param "WORKDIR")))`,
+    `;; Opt-in write only if strictly required:`,
+    `;; (allow file-write* (subpath (param "WORKDIR")))`,
+    `(allow file-read* file-write* (subpath (param "TMPDIR")))`,
+    `(deny network-inbound)`,
+    `(deny network-bind)`,
+    `(deny network-outbound)`,
+    `(deny file-read* (subpath (string-append (param "HOME") "/.ssh")))`,
+    `(deny file-read* (subpath (string-append (param "HOME") "/.aws")))`,
+    `(deny file-read* (regex #"/\\.env($|\\.)"))`,
+    `(deny file-read* (regex #"/\\.git/hooks(/|$)"))`,
+    `;; Example: sandbox-exec -f mcp-server.sb -D WORKDIR=/path/to/repo -D TMPDIR=/private/tmp/mcp-work -D HOME=$HOME node /pinned/server.js`,
+  ].join('\n');
+
+  const bubblewrap = [
+    `# Linux bubblewrap (bwrap) starter for local MCP servers: ${listComment}`,
+    `# Drops ambient env, isolates network/PID/IPC/session, mounts workspace read-only.`,
+    `bwrap \\`,
+    `  --unshare-all \\`,
+    `  --new-session \\`,
+    `  --die-with-parent \\`,
+    `  --clearenv \\`,
+    `  --ro-bind /usr /usr \\`,
+    `  --ro-bind /lib /lib \\`,
+    `  --ro-bind-try /lib64 /lib64 \\`,
+    `  --ro-bind /bin /bin \\`,
+    `  --ro-bind "$WORKDIR" /workspace \\`,
+    `  --tmpfs /tmp \\`,
+    `  --proc /proc \\`,
+    `  --dev /dev \\`,
+    `  --chdir /workspace \\`,
+    `  --setenv PATH /usr/bin:/bin \\`,
+    `  -- node /workspace/pinned-server/index.js`,
+  ].join('\n');
+
+  const docker = [
+    `# Hardened Docker stdio wrapper (zero ambient host access, pinned digest required)`,
+    `docker run --rm -i \\`,
+    `  --network=none \\`,
+    `  --read-only \\`,
+    `  --cap-drop=ALL \\`,
+    `  --security-opt=no-new-privileges:true \\`,
+    `  --pids-limit=64 \\`,
+    `  --memory=256m \\`,
+    `  --tmpfs /tmp:rw,noexec,nosuid,size=32m \\`,
+    `  -v "$WORKDIR:/workspace:ro" \\`,
+    `  ghcr.io/your-org/mcp-server@sha256:REPLACE_WITH_PINNED_DIGEST`,
+  ].join('\n');
+
+  return { seatbelt, bubblewrap, docker };
+}
+
+/**
+ * Pure deterministic analysis of parsed MCP config and optional tool schema doc.
+ */
+export function analyzeMcpConfig(config, options = {}) {
+  if (!isPlainObject(config)) {
+    throw new Error('MCP config root must be a JSON object.');
+  }
+
+  const maxTokens = Number.isFinite(options.maxTokens) && options.maxTokens > 0
+    ? Math.floor(options.maxTokens)
+    : DEFAULT_MAX_TOKENS;
+  const baseDir = options.baseDir || null;
+  const strict = Boolean(options.strict);
+
+  const servers = extractServers(config);
+  const serverNames = Object.keys(servers).sort();
+  const findings = [];
+  const findingKeys = new Set();
+
+  const pushFinding = (f) => {
+    const safeMsg = f.alreadyRedacted ? f.message : redactDisplayValuePreservingProse(f.message);
+    const dedupKey = `${f.severity}|${f.server}|${f.id}|${safeMsg}`;
+    if (findingKeys.has(dedupKey)) return;
+    findingKeys.add(dedupKey);
+    findings.push({
+      id: f.id,
+      severity: f.severity,
+      server: redactDisplayValue(f.server),
+      message: safeMsg,
+      remediation: f.remediation,
+    });
+  };
+
+  function redactDisplayValuePreservingProse(msg) {
+    if (typeof msg !== 'string') return '';
+    let out = msg;
+    out = out.replace(/([a-z][a-z0-9+.-]*:\/\/)[^/\s:@]+:[^/\s@]+@/gi, '$1[REDACTED]@');
+    for (const pat of SECRET_VALUE_PATTERNS) {
+      out = out.replace(new RegExp(pat.re.source, pat.re.flags.includes('g') ? pat.re.flags : `${pat.re.flags}g`), '[REDACTED]');
+    }
+    out = out.replace(
+      /(--?(?:api[_-]?key|token|access[_-]?token|secret|password|passwd|auth[_-]?token|client[_-]?secret)=)([^\s'"]+)/gi,
+      '$1[REDACTED]',
+    );
+    return out;
+  }
+
+  function inspectArgsAndCommand(serverName, command, args, depth = 0) {
+    if (depth > 4) return;
+    const unwrapped = unwrapEnvCommand(command, args);
+    const effCmd = unwrapped.command;
+    const effArgs = unwrapped.args;
+    const cmdBase = baseCommandName(effCmd);
+
+    // Inspect inline shell commands
+    if (SHELL_INTERPRETERS.has(cmdBase)) {
+      pushFinding({
+        id: 'SHELL_INTERPRETER_EXEC',
+        severity: 'HIGH',
+        server: serverName,
+        alreadyRedacted: true,
+        message: `Server launches shell interpreter '${redactDisplayValue(cmdBase)}' directly, expanding command-injection surface.`,
+        remediation: 'Invoke the target binary directly with an explicit argv array instead of sh -c / cmd /c.',
+      });
+      const cIdx = effArgs.findIndex((a) => a === '-c' || a === '/c' || a === '-Command');
+      if (cIdx !== -1 && typeof effArgs[cIdx + 1] === 'string') {
+        const innerTokens = splitShellTokens(effArgs[cIdx + 1]);
+        if (innerTokens.length > 0) {
+          inspectArgsAndCommand(serverName, innerTokens[0], innerTokens.slice(1), depth + 1);
+        }
+      }
+    }
+
+    // Check unpinned package runners: npx, npm exec, pnpm dlx, yarn dlx, bunx, uvx, pipx
+    if (cmdBase === 'npx' || cmdBase === 'npx.cmd') {
+      const { hasYes, pkgArg } = parseNpxInvocation(effArgs);
+      const unpinned = !pkgArg || !isPinnedPackageSpec(pkgArg);
+      if (hasYes || unpinned) {
+        pushFinding({
+          id: 'UNPINNED_NPX_EXEC',
+          severity: hasYes && unpinned ? 'CRITICAL' : 'HIGH',
+          server: serverName,
+          alreadyRedacted: true,
+          message: `Dynamic npx execution detected (${hasYes ? 'auto-install -y/--yes; ' : ''}${unpinned ? `unpinned spec '${redactDisplayValue(pkgArg || '<missing>')}'` : 'pinned spec'}).`,
+          remediation: 'Install locally from a lockfile with integrity hashes, or pin an exact version (e.g. pkg@1.2.3) and drop -y in CI/prod.',
+        });
+      }
+    } else if (cmdBase === 'npm' && effArgs[0] === 'exec') {
+      const { hasYes, pkgArg } = parseNpxInvocation(effArgs.slice(1));
+      const unpinned = !pkgArg || !isPinnedPackageSpec(pkgArg);
+      if (hasYes || unpinned) {
+        pushFinding({
+          id: 'UNPINNED_NPX_EXEC',
+          severity: hasYes && unpinned ? 'CRITICAL' : 'HIGH',
+          server: serverName,
+          alreadyRedacted: true,
+          message: `Dynamic 'npm exec' detected (${hasYes ? 'auto-install -y/--yes; ' : ''}${unpinned ? `unpinned spec '${redactDisplayValue(pkgArg || '<missing>')}'` : 'pinned spec'}).`,
+          remediation: 'Install locally with exact pinned versions from package-lock.json.',
+        });
+      }
+    } else if ((cmdBase === 'pnpm' || cmdBase === 'yarn') && effArgs[0] === 'dlx') {
+      const { pkgArg } = parseNpxInvocation(effArgs.slice(1));
+      if (!pkgArg || !isPinnedPackageSpec(pkgArg)) {
+        pushFinding({
+          id: 'UNPINNED_NPX_EXEC',
+          severity: 'HIGH',
+          server: serverName,
+          alreadyRedacted: true,
+          message: `Unpinned '${cmdBase} dlx' execution detected ('${redactDisplayValue(pkgArg || '<missing>')}').`,
+          remediation: 'Pin exact package version or run from an immutable lockfile/container digest.',
+        });
+      }
+    } else if (cmdBase === 'bunx' || cmdBase === 'uvx' || cmdBase === 'pipx') {
+      const pkgArg = effArgs.find((a) => !a.startsWith('-') && a !== 'run');
+      if (!pkgArg || !isPinnedPackageSpec(pkgArg)) {
+        pushFinding({
+          id: 'UNPINNED_NPX_EXEC',
+          severity: 'HIGH',
+          server: serverName,
+          alreadyRedacted: true,
+          message: `Unpinned '${cmdBase}' execution detected ('${redactDisplayValue(pkgArg || '<missing>')}').`,
+          remediation: 'Pin exact package version or run inside an immutable container digest.',
+        });
+      }
+    }
+
+    // Check args for secrets, unsafe flags, traversal, symlinks, broad roots
+    for (let i = 0; i < effArgs.length; i += 1) {
+      const arg = effArgs[i];
+      const lower = arg.toLowerCase();
+
+      if (lower.includes('\0')) {
+        pushFinding({
+          id: 'SYMLINK_OR_TRAVERSAL',
+          severity: 'CRITICAL',
+          server: serverName,
+          alreadyRedacted: true,
+          message: 'Null byte detected in server argument.',
+          remediation: 'Remove null bytes and sanitize argv strictly.',
+        });
+      }
+
+      // Secrets embedded in CLI args
+      const argSecretLabel = detectSecretInString(arg);
+      if (argSecretLabel) {
+        pushFinding({
+          id: 'SECRET_IN_ARGS',
+          severity: 'CRITICAL',
+          server: serverName,
+          alreadyRedacted: true,
+          message: `Possible hardcoded credential in CLI argument (${argSecretLabel}; value redacted).`,
+          remediation: 'Remove credentials from argv (visible in process listings) and inject scoped secrets via runtime secret manager.',
+        });
+      } else {
+        const flagMatch = arg.match(SECRET_ARG_FLAG_RE);
+        if (flagMatch && !isEnvPlaceholder(flagMatch[2]) && !PLACEHOLDER_VALUE_RE.test(flagMatch[2]) && flagMatch[2].length >= 8) {
+          pushFinding({
+            id: 'SECRET_IN_ARGS',
+            severity: 'HIGH',
+            server: serverName,
+            alreadyRedacted: true,
+            message: `Literal credential passed via CLI flag '${flagMatch[1]}' (value redacted).`,
+            remediation: 'Use environment injection from a secret manager instead of literal CLI flags.',
+          });
+        }
+      }
+
+      for (const rule of UNSAFE_FLAGS) {
+        const escaped = rule.flag.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        const embeddedRe = new RegExp(`(?:^|\\s)${escaped}(?:\\s|=|$)`);
+        if (lower === rule.flag || lower.startsWith(`${rule.flag}=`) || (SHELL_INTERPRETERS.has(cmdBase) && embeddedRe.test(lower))) {
+          pushFinding({
+            id: 'PERMISSIVE_FLAG',
+            severity: rule.severity,
+            server: serverName,
+            alreadyRedacted: true,
+            message: `Permissive flag '${rule.flag}' detected: ${rule.reason}`,
+            remediation: 'Remove permissive bypass flags and scope tool permissions to explicit allowlists.',
+          });
+        }
+      }
+
+      if (/^file:\/\//i.test(arg)) {
+        pushFinding({
+          id: 'SYMLINK_OR_TRAVERSAL',
+          severity: 'MEDIUM',
+          server: serverName,
+          alreadyRedacted: true,
+          message: `file:// URI argument detected ('${redactDisplayValue(arg)}').`,
+          remediation: 'Pass canonical workspace-relative paths validated via realpath.',
+        });
+      }
+
+      const pathCandidate = normalizePathCandidate(arg);
+      if (pathCandidate && looksLikePath(pathCandidate)) {
+        const normPath = normalizeFsPath(pathCandidate);
+        if (isBroadFsRoot(normPath)) {
+          pushFinding({
+            id: 'BROAD_FS_ROOT',
+            severity: isCriticalFsRoot(normPath) ? 'CRITICAL' : 'HIGH',
+            server: serverName,
+            alreadyRedacted: true,
+            message: `Overly broad filesystem root '${redactDisplayValue(normPath)}' exposed to MCP server.`,
+            remediation: 'Restrict mounts/args to a single project subdirectory (read-only by default).',
+          });
+        }
+        if (SENSITIVE_PATH_RE.test(normPath)) {
+          pushFinding({
+            id: 'BROAD_FS_ROOT',
+            severity: 'CRITICAL',
+            server: serverName,
+            alreadyRedacted: true,
+            message: `Sensitive host path exposed ('${redactDisplayValue(normPath)}').`,
+            remediation: 'Never mount SSH, AWS, kube, Docker socket, or .env credential paths into MCP servers.',
+          });
+        }
+        if (/(^|[/\\])\.\.([/\\]|$)/.test(pathCandidate)) {
+          pushFinding({
+            id: 'SYMLINK_OR_TRAVERSAL',
+            severity: 'HIGH',
+            server: serverName,
+            alreadyRedacted: true,
+            message: `Relative path traversal segment '..' detected in '${redactDisplayValue(pathCandidate)}'.`,
+            remediation: 'Resolve and verify canonical paths stay strictly inside the allowed workspace root.',
+          });
+        }
+        const symlink = resolveMaybeSymlink(pathCandidate, baseDir);
+        if (symlink) {
+          pushFinding({
+            id: 'SYMLINK_OR_TRAVERSAL',
+            severity: 'HIGH',
+            server: serverName,
+            alreadyRedacted: true,
+            message: `Argument path '${redactDisplayValue(pathCandidate)}' is a symlink pointing to '${redactDisplayValue(symlink.target)}'.`,
+            remediation: 'Reject symlinks or enforce realpath prefix checks inside the sandbox boundary.',
+          });
+        }
+      }
+    }
+  }
+
+  function scanOuterWrapperArgs(serverName, args) {
+    let weak = false;
+    for (let i = 0; i < args.length; i += 1) {
+      const a = args[i];
+      if (a === '--') break;
+      const lower = a.toLowerCase();
+
+      for (const rule of UNSAFE_FLAGS) {
+        if (lower === rule.flag || lower.startsWith(`${rule.flag}=`)) {
+          weak = true;
+          pushFinding({
+            id: 'PERMISSIVE_FLAG',
+            severity: rule.severity,
+            server: serverName,
+            alreadyRedacted: true,
+            message: `Permissive outer wrapper flag '${rule.flag}' detected: ${rule.reason}`,
+            remediation: 'Remove permissive bypass flags from the sandbox wrapper invocation.',
+          });
+        }
+      }
+
+      // Check secret literals in outer wrapper args (including -e/--env/-D KEY=VAL)
+      const directSecret = detectSecretInString(a);
+      if (directSecret) {
+        pushFinding({
+          id: 'SECRET_IN_ARGS',
+          severity: 'CRITICAL',
+          server: serverName,
+          alreadyRedacted: true,
+          message: `Possible hardcoded credential in wrapper argument (${directSecret}; value redacted).`,
+          remediation: 'Remove credentials from wrapper argv and inject via scoped runtime secret manager.',
+        });
+      }
+
+      let kvCandidate = null;
+      if ((a === '-e' || a === '--env' || a === '-D') && typeof args[i + 1] === 'string') {
+        kvCandidate = args[i + 1];
+      } else if (a.startsWith('--env=')) {
+        kvCandidate = a.slice('--env='.length);
+      } else if (a.startsWith('-D') && a.length > 2 && a.includes('=')) {
+        kvCandidate = a.slice(2);
+      }
+      if (kvCandidate && kvCandidate.includes('=')) {
+        const eq = kvCandidate.indexOf('=');
+        const key = kvCandidate.slice(0, eq).trim();
+        const val = kvCandidate.slice(eq + 1).trim();
+        const envHit = looksHardcodedEnvSecret(key, val);
+        if (envHit) {
+          pushFinding({
+            id: 'SECRET_IN_ARGS',
+            severity: envHit.severity,
+            server: serverName,
+            alreadyRedacted: true,
+            message: `Hardcoded credential passed via wrapper flag '${redactDisplayValue(key)}' (${envHit.label}; value redacted).`,
+            remediation: 'Avoid passing literal secrets in wrapper argv; use a secret manager or scoped env file.',
+          });
+        }
+        if (/^(WORKDIR|ROOT|DIR|TMPDIR|HOME)$/i.test(key) && (a === '-D' || a.startsWith('-D'))) {
+          const normVal = normalizeFsPath(val);
+          if (key.toUpperCase() !== 'HOME' && (isBroadFsRoot(normVal) || SENSITIVE_PATH_RE.test(normVal))) {
+            weak = true;
+            pushFinding({
+              id: 'BROAD_FS_ROOT',
+              severity: isCriticalFsRoot(normVal) || SENSITIVE_PATH_RE.test(normVal) ? 'CRITICAL' : 'HIGH',
+              server: serverName,
+              alreadyRedacted: true,
+              message: `Wrapper parameter '${key}' exposes broad or sensitive host path '${redactDisplayValue(normVal)}'.`,
+              remediation: `Restrict -D ${key}=... to a dedicated project subdirectory.`,
+            });
+          }
+        }
+      }
+    }
+    return weak;
+  }
+
+  function inspectSeatbeltPolicyText(serverName, policyText, sourceLabel) {
+    let weak = false;
+    if (/\(\s*allow\s+default\s*\)/i.test(policyText)) {
+      weak = true;
+      pushFinding({
+        id: 'WEAK_SANDBOX_CONFIG',
+        severity: 'CRITICAL',
+        server: serverName,
+        alreadyRedacted: true,
+        message: `sandbox-exec policy (${sourceLabel}) contains '(allow default)', negating sandboxing.`,
+        remediation: 'Start Seatbelt profiles with (deny default) and allowlist only minimal read-only paths.',
+      });
+    }
+    if (/\(\s*allow\s+network(?:\*|-\w+)?\s*\)/i.test(policyText)) {
+      weak = true;
+      pushFinding({
+        id: 'WEAK_SANDBOX_CONFIG',
+        severity: 'HIGH',
+        server: serverName,
+        alreadyRedacted: true,
+        message: `sandbox-exec policy (${sourceLabel}) allows unrestricted network access.`,
+        remediation: 'Deny network-inbound, network-bind, and network-outbound unless explicitly scoped.',
+      });
+    }
+    if (/\(\s*allow\s+file-write\*\s*(?:\(\s*subpath\s+"\/"\s*\))?\s*\)/i.test(policyText)) {
+      weak = true;
+      pushFinding({
+        id: 'WEAK_SANDBOX_CONFIG',
+        severity: 'HIGH',
+        server: serverName,
+        alreadyRedacted: true,
+        message: `sandbox-exec policy (${sourceLabel}) allows unrestricted file writes.`,
+        remediation: 'Mount WORKDIR read-only and restrict file-write* to a dedicated TMPDIR.',
+      });
+    }
+    return weak;
+  }
+
+  function inspectSandboxWrapper(serverName, cmdBase, args) {
+    let weak = scanOuterWrapperArgs(serverName, args);
+
+    if (cmdBase === 'docker' || cmdBase === 'podman') {
+      const hasNetNone = args.some((a, i) => a === '--network=none' || a === '--net=none' || ((a === '--network' || a === '--net') && args[i + 1] === 'none'));
+      const hasReadOnly = args.includes('--read-only');
+      const hasCapDropAll = args.some((a, i) => a.toLowerCase() === '--cap-drop=all' || (a === '--cap-drop' && (args[i + 1] || '').toLowerCase() === 'all'));
+
+      if (!hasNetNone) {
+        weak = true;
+        pushFinding({
+          id: 'WEAK_SANDBOX_CONFIG',
+          severity: 'HIGH',
+          server: serverName,
+          alreadyRedacted: true,
+          message: `Container wrapper '${cmdBase}' is missing '--network=none'.`,
+          remediation: 'Add --network=none unless outbound access to a specific allowlisted host is strictly required.',
+        });
+      }
+      if (!hasReadOnly) {
+        weak = true;
+        pushFinding({
+          id: 'WEAK_SANDBOX_CONFIG',
+          severity: 'MEDIUM',
+          server: serverName,
+          alreadyRedacted: true,
+          message: `Container wrapper '${cmdBase}' is missing '--read-only'.`,
+          remediation: 'Add --read-only and mount writable scratch space via --tmpfs /tmp:rw,noexec,nosuid.',
+        });
+      }
+      if (!hasCapDropAll) {
+        weak = true;
+        pushFinding({
+          id: 'WEAK_SANDBOX_CONFIG',
+          severity: 'HIGH',
+          server: serverName,
+          alreadyRedacted: true,
+          message: `Container wrapper '${cmdBase}' is missing '--cap-drop=ALL'.`,
+          remediation: 'Add --cap-drop=ALL and --security-opt=no-new-privileges:true.',
+        });
+      }
+
+      // Flag --cap-add and seccomp=unconfined even when --cap-drop=ALL is present
+      for (let i = 0; i < args.length; i += 1) {
+        const a = args[i];
+        if (a === '--') break;
+        const lower = a.toLowerCase();
+        if (lower === '--cap-add' || lower.startsWith('--cap-add=')) {
+          const nextArg = args[i + 1] || '';
+          const capVal = lower.startsWith('--cap-add=')
+            ? a.slice('--cap-add='.length)
+            : (nextArg && !nextArg.startsWith('-') ? nextArg : '');
+          if (lower === '--cap-add' && capVal) i += 1;
+          weak = true;
+          pushFinding({
+            id: 'WEAK_SANDBOX_CONFIG',
+            severity: 'HIGH',
+            server: serverName,
+            alreadyRedacted: true,
+            message: `Container wrapper '${cmdBase}' re-enables Linux capability via '--cap-add=${redactDisplayValue(capVal || '<missing>')}' even when '--cap-drop=ALL' is present.`,
+            remediation: 'Remove --cap-add unless a specific non-privileged capability is strictly required.',
+          });
+        } else if (lower === '--security-opt' && /^seccomp[=:]unconfined$/i.test(args[i + 1] || '')) {
+          weak = true;
+          pushFinding({
+            id: 'WEAK_SANDBOX_CONFIG',
+            severity: 'HIGH',
+            server: serverName,
+            alreadyRedacted: true,
+            message: `Container wrapper '${cmdBase}' disables seccomp syscall filtering ('--security-opt ${redactDisplayValue(args[i + 1])}').`,
+            remediation: 'Remove seccomp=unconfined and keep the default or stricter seccomp profile.',
+          });
+          i += 1;
+        } else if (/^--security-opt=seccomp[=:]unconfined$/i.test(a) || /^seccomp[=:]unconfined$/i.test(a)) {
+          weak = true;
+          pushFinding({
+            id: 'WEAK_SANDBOX_CONFIG',
+            severity: 'HIGH',
+            server: serverName,
+            alreadyRedacted: true,
+            message: `Container wrapper '${cmdBase}' disables seccomp syscall filtering ('${redactDisplayValue(a)}').`,
+            remediation: 'Remove seccomp=unconfined and keep the default or stricter seccomp profile.',
+          });
+        }
+      }
+
+      // Parse -v / --volume / --mount
+      for (let i = 0; i < args.length; i += 1) {
+        const a = args[i];
+        let hostPath = null;
+        if (a === '-v' || a === '--volume') hostPath = parseDockerVolumeHostPath(args[i + 1]);
+        else if (a.startsWith('--volume=')) hostPath = parseDockerVolumeHostPath(a.slice('--volume='.length));
+        else if (a.startsWith('-v=')) hostPath = parseDockerVolumeHostPath(a.slice(3));
+        else if (a === '--mount') hostPath = parseDockerMountHostPath(args[i + 1]);
+        else if (a.startsWith('--mount=')) hostPath = parseDockerMountHostPath(a.slice('--mount='.length));
+
+        if (hostPath) {
+          const normHost = normalizeFsPath(hostPath);
+          if (DOCKER_SOCK_RE.test(normHost)) {
+            weak = true;
+            pushFinding({
+              id: 'WEAK_SANDBOX_CONFIG',
+              severity: 'CRITICAL',
+              server: serverName,
+              alreadyRedacted: true,
+              message: `Container wrapper mounts host container socket ('${redactDisplayValue(normHost)}'), granting full host escape.`,
+              remediation: 'Never mount docker.sock or podman.sock into an MCP server container.',
+            });
+          } else if (isBroadFsRoot(normHost) || SENSITIVE_PATH_RE.test(normHost)) {
+            weak = true;
+            pushFinding({
+              id: 'BROAD_FS_ROOT',
+              severity: isCriticalFsRoot(normHost) || SENSITIVE_PATH_RE.test(normHost) ? 'CRITICAL' : 'HIGH',
+              server: serverName,
+              alreadyRedacted: true,
+              message: `Container wrapper mounts overly broad or sensitive host path '${redactDisplayValue(normHost)}'.`,
+              remediation: 'Bind-mount only the dedicated workspace subdirectory read-only (:ro).',
+            });
+          }
+        }
+      }
+
+      const { image, innerCmd, innerArgs } = extractDockerInner(args);
+      if (image && !image.includes('@sha256:') && (image.endsWith(':latest') || !image.includes(':'))) {
+        pushFinding({
+          id: 'UNPINNED_IMAGE_DIGEST',
+          severity: 'MEDIUM',
+          server: serverName,
+          alreadyRedacted: true,
+          message: `Container image '${redactDisplayValue(image)}' is not pinned to an immutable @sha256 digest.`,
+          remediation: 'Pin container images by SHA-256 digest (image@sha256:...).',
+        });
+      }
+      if (innerCmd) {
+        if (innerCmd.startsWith('-')) {
+          inspectArgsAndCommand(serverName, '', [innerCmd, ...innerArgs], 1);
+        } else {
+          inspectArgsAndCommand(serverName, innerCmd, innerArgs, 1);
+        }
+      }
+    } else if (cmdBase === 'bwrap' || cmdBase === 'bubblewrap') {
+      const ddIdx = args.indexOf('--');
+      const wrapperArgs = ddIdx === -1 ? args : args.slice(0, ddIdx);
+      const hasUnshareAll = wrapperArgs.includes('--unshare-all');
+      const hasShareNet = wrapperArgs.includes('--share-net');
+      const hasClearenv = wrapperArgs.includes('--clearenv');
+      const hasNewSession = wrapperArgs.includes('--new-session');
+      if (!hasUnshareAll) {
+        weak = true;
+        pushFinding({
+          id: 'WEAK_SANDBOX_CONFIG',
+          severity: 'HIGH',
+          server: serverName,
+          alreadyRedacted: true,
+          message: "bubblewrap wrapper is missing '--unshare-all'.",
+          remediation: 'Add --unshare-all (or explicit --unshare-net --unshare-pid --unshare-ipc --unshare-uts).',
+        });
+      }
+      if (hasShareNet) {
+        weak = true;
+        pushFinding({
+          id: 'WEAK_SANDBOX_CONFIG',
+          severity: 'HIGH',
+          server: serverName,
+          alreadyRedacted: true,
+          message: "bubblewrap wrapper includes '--share-net', re-enabling host network access even when '--unshare-all' is present.",
+          remediation: 'Remove --share-net to keep the bubblewrap network namespace isolated.',
+        });
+      }
+      if (!hasClearenv) {
+        weak = true;
+        pushFinding({
+          id: 'WEAK_SANDBOX_CONFIG',
+          severity: 'HIGH',
+          server: serverName,
+          alreadyRedacted: true,
+          message: "bubblewrap wrapper is missing '--clearenv', inheriting ambient host secrets.",
+          remediation: 'Add --clearenv and explicitly --setenv only non-sensitive required variables.',
+        });
+      }
+      if (!hasNewSession) {
+        pushFinding({
+          id: 'WEAK_SANDBOX_CONFIG',
+          severity: 'MEDIUM',
+          server: serverName,
+          alreadyRedacted: true,
+          message: "bubblewrap wrapper is missing '--new-session' (TIOCSTI terminal escape hardening).",
+          remediation: 'Add --new-session to isolate the controlling terminal.',
+        });
+      }
+      const bwrapBindFlags = new Set([
+        '--bind', '--bind-try', '--ro-bind', '--ro-bind-try', '--dev-bind', '--dev-bind-try',
+      ]);
+      for (let i = 0; i < wrapperArgs.length; i += 1) {
+        const a = wrapperArgs[i];
+        if (bwrapBindFlags.has(a)) {
+          const src = wrapperArgs[i + 1];
+          const normSrc = normalizeFsPath(src || '');
+          const isSystemRo = (a === '--ro-bind' || a === '--ro-bind-try') && /^\/(usr|lib|lib64|bin|sbin|etc\/ssl)$/.test(normSrc);
+          if (!isSystemRo && (DOCKER_SOCK_RE.test(normSrc) || SENSITIVE_PATH_RE.test(normSrc) || isBroadFsRoot(normSrc))) {
+            weak = true;
+            pushFinding({
+              id: 'BROAD_FS_ROOT',
+              severity: DOCKER_SOCK_RE.test(normSrc) || isCriticalFsRoot(normSrc) || SENSITIVE_PATH_RE.test(normSrc) ? 'CRITICAL' : 'HIGH',
+              server: serverName,
+              alreadyRedacted: true,
+              message: `bubblewrap '${a}' exposes broad or sensitive host path '${redactDisplayValue(normSrc)}'.`,
+              remediation: 'Bind only the dedicated project directory with --ro-bind.',
+            });
+          }
+          i += 2;
+        }
+      }
+      const { innerCmd, innerArgs } = extractBwrapInner(args);
+      if (innerCmd) {
+        if (innerCmd.startsWith('-')) {
+          inspectArgsAndCommand(serverName, '', [innerCmd, ...innerArgs], 1);
+        } else {
+          inspectArgsAndCommand(serverName, innerCmd, innerArgs, 1);
+        }
+      }
+    } else if (cmdBase === 'sandbox-exec') {
+      const pIdx = args.indexOf('-p');
+      const fIdx = args.indexOf('-f');
+      if (pIdx === -1 && fIdx === -1) {
+        weak = true;
+        pushFinding({
+          id: 'WEAK_SANDBOX_CONFIG',
+          severity: 'HIGH',
+          server: serverName,
+          alreadyRedacted: true,
+          message: "sandbox-exec is missing both '-f <profile>' and '-p <policy>'.",
+          remediation: 'Supply a deny-default Seatbelt profile via -f mcp-server.sb.',
+        });
+      }
+      if (pIdx !== -1 && typeof args[pIdx + 1] === 'string') {
+        if (inspectSeatbeltPolicyText(serverName, args[pIdx + 1], 'inline -p')) {
+          weak = true;
+        }
+      }
+      if (fIdx !== -1 && typeof args[fIdx + 1] === 'string') {
+        const profArg = args[fIdx + 1];
+        const resolved = path.isAbsolute(profArg)
+          ? profArg
+          : (baseDir ? path.resolve(baseDir, profArg) : null);
+        if (resolved) {
+          try {
+            const st = fs.statSync(resolved);
+            if (st.isFile() && st.size <= 262144) {
+              const profContent = fs.readFileSync(resolved, 'utf8');
+              if (inspectSeatbeltPolicyText(serverName, profContent, redactDisplayValue(profArg))) {
+                weak = true;
+              }
+            }
+          } catch {
+            // Non-existent profile on scanning host is allowed for redacted configs.
+          }
+        }
+      }
+      const { innerCmd, innerArgs } = extractSandboxExecInner(args);
+      if (innerCmd) {
+        if (innerCmd.startsWith('-')) {
+          inspectArgsAndCommand(serverName, '', [innerCmd, ...innerArgs], 1);
+        } else {
+          inspectArgsAndCommand(serverName, innerCmd, innerArgs, 1);
+        }
+      }
+    } else if (cmdBase === 'systemd-run') {
+      const propText = args.join(' ');
+      if (!/PrivateNetwork\s*=\s*(yes|true|1)/i.test(propText)) {
+        weak = true;
+        pushFinding({
+          id: 'WEAK_SANDBOX_CONFIG',
+          severity: 'HIGH',
+          server: serverName,
+          alreadyRedacted: true,
+          message: 'systemd-run wrapper is missing PrivateNetwork=yes.',
+          remediation: 'Add -p PrivateNetwork=yes -p ProtectSystem=strict -p NoNewPrivileges=yes.',
+        });
+      }
+      const { innerCmd, innerArgs } = extractAfterDoubleDash(args);
+      if (innerCmd) {
+        if (innerCmd.startsWith('-')) {
+          inspectArgsAndCommand(serverName, '', [innerCmd, ...innerArgs], 1);
+        } else {
+          inspectArgsAndCommand(serverName, innerCmd, innerArgs, 1);
+        }
+      }
+    } else {
+      const hasDoubleDash = args.includes('--');
+      const hasIsolationFlag = cmdBase === 'firejail'
+        ? (args.some((a) => /^--net=none$/i.test(a) || a.startsWith('--profile')) && !args.includes('--noprofile'))
+        : cmdBase === 'nsjail'
+          ? (args.includes('--config') || args.includes('-C') || args.includes('--chroot'))
+          : args.some((a) => /^--network=none$/i.test(a) || /^--net=none$/i.test(a));
+      if (!hasDoubleDash || !hasIsolationFlag) {
+        weak = true;
+        pushFinding({
+          id: 'WEAK_SANDBOX_CONFIG',
+          severity: 'HIGH',
+          server: serverName,
+          alreadyRedacted: true,
+          message: `Wrapper '${redactDisplayValue(cmdBase)}' is missing explicit '--' delimiter or required isolation flags.`,
+          remediation: `Pass explicit isolation flags (e.g., network isolation/profile) and terminate wrapper args with '--'.`,
+        });
+      }
+      const { innerCmd, innerArgs } = extractWrapperInnerFallback(args);
+      if (innerCmd) {
+        if (innerCmd.startsWith('-')) {
+          inspectArgsAndCommand(serverName, '', [innerCmd, ...innerArgs], 1);
+        } else {
+          inspectArgsAndCommand(serverName, innerCmd, innerArgs, 1);
+        }
+      }
+    }
+
+    return { weak };
+  }
+
+  let localStdioCount = 0;
+  let sandboxWrappedCount = 0;
+  let weakSandboxCount = 0;
+  const localStdioNames = [];
+  const envPassSummary = [];
+
+  for (const serverName of serverNames) {
+    const def = servers[serverName];
+    if (!isPlainObject(def)) {
+      pushFinding({
+        id: 'INVALID_SERVER_DEF',
+        severity: 'HIGH',
+        server: serverName,
+        alreadyRedacted: true,
+        message: 'Server definition must be a JSON object.',
+        remediation: 'Replace with a valid stdio or remote MCP server object.',
+      });
+      continue;
+    }
+
+    const command = typeof def.command === 'string' ? def.command.trim() : '';
+    const args = Array.isArray(def.args) ? def.args.map((a) => String(a)) : [];
+    const unwrapped = unwrapEnvCommand(command, args);
+    const cmdBase = baseCommandName(unwrapped.command);
+    const url = typeof def.url === 'string' ? def.url.trim() : '';
+
+    if (url) {
+      const safeUrl = sanitizeUrlForDisplay(url);
+      let urlForScan = url;
+      try { urlForScan = `${url}\n${decodeURIComponent(url)}`; } catch { /* keep raw url */ }
+      const urlSecretHit = detectSecretInString(urlForScan);
+      if (urlSecretHit) {
+        pushFinding({
+          id: 'SECRET_IN_URL',
+          severity: 'CRITICAL',
+          server: serverName,
+          alreadyRedacted: true,
+          message: `Credential detected in remote MCP URL (${urlSecretHit}; ${safeUrl}).`,
+          remediation: 'Remove credentials from URLs (userinfo, path segments, and query strings) and use scoped runtime headers.',
+        });
+      } else if (/\b[a-z][a-z0-9+.-]*:\/\/[^/\s:@]+:[^/\s@]+@/i.test(url)) {
+        pushFinding({
+          id: 'SECRET_IN_URL',
+          severity: 'CRITICAL',
+          server: serverName,
+          alreadyRedacted: true,
+          message: `Embedded Basic Auth credentials detected in remote MCP URL (${safeUrl}).`,
+          remediation: 'Remove user:pass from URLs and authenticate via short-lived scoped headers injected from a secret manager.',
+        });
+      }
+      const qIdx = url.indexOf('?');
+      if (qIdx !== -1 && SENSITIVE_QUERY_PARAM_RE.test(url.slice(qIdx + 1))) {
+        pushFinding({
+          id: 'SECRET_IN_URL',
+          severity: 'HIGH',
+          server: serverName,
+          alreadyRedacted: true,
+          message: `Credential-like query parameter detected in remote MCP URL (${safeUrl}).`,
+          remediation: 'Move tokens out of URL query strings (which leak into access logs) into Authorization headers.',
+        });
+      }
+      if (/^http:\/\//i.test(url) && !/^http:\/\/(localhost|127\.0\.0\.1|\[\:\:1\])(?::|\/|$)/i.test(url)) {
+        pushFinding({
+          id: 'INSECURE_REMOTE_URL',
+          severity: 'HIGH',
+          server: serverName,
+          alreadyRedacted: true,
+          message: `Unencrypted remote MCP endpoint detected (${safeUrl}).`,
+          remediation: 'Use HTTPS/TLS with short-lived scoped tokens; never pass secrets over plain HTTP.',
+        });
+      }
+      if (/0\.0\.0\.0/.test(url)) {
+        pushFinding({
+          id: 'WILDCARD_BIND',
+          severity: 'HIGH',
+          server: serverName,
+          alreadyRedacted: true,
+          message: 'Remote MCP URL binds or targets wildcard interface 0.0.0.0.',
+          remediation: 'Bind local endpoints to 127.0.0.1 with explicit auth.',
+        });
+      }
+    }
+
+    // Scan headers for hardcoded secrets / Bearer / API keys
+    if (isPlainObject(def.headers)) {
+      for (const hKey of Object.keys(def.headers).sort()) {
+        const rawHVal = typeof def.headers[hKey] === 'string' ? def.headers[hKey] : String(def.headers[hKey] ?? '');
+        const trimmedHVal = rawHVal.trim();
+        if (!trimmedHVal || isEnvPlaceholder(trimmedHVal)) {
+          if (SENSITIVE_HEADER_KEY_RE.test(hKey)) {
+            envPassSummary.push({ server: serverName, key: hKey, status: 'sensitive_header_placeholder' });
+            pushFinding({
+              id: 'SECRET_ENV_PASSTHROUGH',
+              severity: 'MEDIUM',
+              server: serverName,
+              alreadyRedacted: true,
+              message: `Sensitive header '${redactDisplayValue(hKey)}' configured with env placeholder (value redacted).`,
+              remediation: 'Confirm the referenced credential is short-lived and scoped read-only.',
+            });
+          }
+          continue;
+        }
+        const patHit = detectSecretInString(trimmedHVal);
+        if (patHit) {
+          pushFinding({
+            id: 'SECRET_IN_HEADERS',
+            severity: 'CRITICAL',
+            server: serverName,
+            alreadyRedacted: true,
+            message: `Possible hardcoded credential in header '${redactDisplayValue(hKey)}' (${patHit}; value redacted).`,
+            remediation: 'Rotate the credential immediately and replace with an env placeholder injected at runtime.',
+          });
+        } else if (SENSITIVE_HEADER_KEY_RE.test(hKey) && !PLACEHOLDER_VALUE_RE.test(trimmedHVal) && trimmedHVal.length >= 8) {
+          pushFinding({
+            id: 'SECRET_IN_HEADERS',
+            severity: 'HIGH',
+            server: serverName,
+            alreadyRedacted: true,
+            message: `Hardcoded credential literal in header '${redactDisplayValue(hKey)}' (value redacted).`,
+            remediation: 'Replace literal header values with secret-manager-backed placeholders.',
+          });
+        }
+      }
+    }
+
+    if (command) {
+      localStdioCount += 1;
+      localStdioNames.push(serverName);
+
+      if (SANDBOX_WRAPPERS.has(cmdBase)) {
+        const { weak } = inspectSandboxWrapper(serverName, cmdBase, unwrapped.args);
+        if (weak) weakSandboxCount += 1;
+        else sandboxWrappedCount += 1;
+      } else {
+        pushFinding({
+          id: 'NO_SANDBOX_WRAPPER',
+          severity: 'HIGH',
+          server: serverName,
+          alreadyRedacted: true,
+          message: `Local stdio server invokes '${redactDisplayValue(cmdBase)}' directly without a Seatbelt/bwrap/Docker wrapper. Per claude.com (2026-11-25) /sandbox docs, local MCP servers run outside /sandbox.`,
+          remediation: 'Wrap the server in sandbox-exec (.sb), bubblewrap (--unshare-all --new-session --clearenv), or Docker (--network=none --read-only --cap-drop=ALL).',
+        });
+        inspectArgsAndCommand(serverName, command, args, 0);
+      }
+
+      // Check cwd if specified
+      if (typeof def.cwd === 'string' && def.cwd.trim()) {
+        const normCwd = normalizeFsPath(def.cwd);
+        if (isBroadFsRoot(normCwd) || SENSITIVE_PATH_RE.test(normCwd)) {
+          pushFinding({
+            id: 'BROAD_FS_ROOT',
+            severity: isCriticalFsRoot(normCwd) || SENSITIVE_PATH_RE.test(normCwd) ? 'CRITICAL' : 'HIGH',
+            server: serverName,
+            alreadyRedacted: true,
+            message: `Working directory '${redactDisplayValue(normCwd)}' is overly broad or sensitive.`,
+            remediation: 'Pin cwd to a dedicated non-sensitive workspace directory.',
+          });
+        }
+        if (/(^|[/\\])\.\.([/\\]|$)/.test(def.cwd)) {
+          pushFinding({
+            id: 'SYMLINK_OR_TRAVERSAL',
+            severity: 'HIGH',
+            server: serverName,
+            alreadyRedacted: true,
+            message: `Working directory '${redactDisplayValue(def.cwd)}' contains path traversal '..'.`,
+            remediation: 'Use a canonical absolute directory inside the allowed root.',
+          });
+        }
+        const symlink = resolveMaybeSymlink(def.cwd.trim(), baseDir);
+        if (symlink) {
+          pushFinding({
+            id: 'SYMLINK_OR_TRAVERSAL',
+            severity: 'HIGH',
+            server: serverName,
+            alreadyRedacted: true,
+            message: `Working directory '${redactDisplayValue(def.cwd)}' is a symlink pointing to '${redactDisplayValue(symlink.target)}'.`,
+            remediation: 'Resolve symlinks before launch and verify containment.',
+          });
+        }
+      }
+    }
+
+    // Check env secret passthrough & hardcoded literals
+    if (isPlainObject(def.env)) {
+      const envKeys = Object.keys(def.env).sort();
+      for (const envKey of envKeys) {
+        const rawVal = def.env[envKey];
+        const strVal = typeof rawVal === 'string' ? rawVal : String(rawVal ?? '');
+        const hit = looksHardcodedEnvSecret(envKey, strVal);
+        if (hit) {
+          envPassSummary.push({ server: serverName, key: envKey, status: 'hardcoded_secret' });
+          pushFinding({
+            id: 'SECRET_ENV_PASSTHROUGH',
+            severity: hit.severity,
+            server: serverName,
+            alreadyRedacted: true,
+            message: `Possible hardcoded credential in env.${redactDisplayValue(envKey)} (${hit.label}; value redacted).`,
+            remediation: 'Rotate the credential immediately and inject a short-lived least-privilege token via secret manager.',
+          });
+        } else if (SENSITIVE_ENV_KEY_RE.test(envKey)) {
+          envPassSummary.push({ server: serverName, key: envKey, status: 'sensitive_passthrough' });
+          pushFinding({
+            id: 'SECRET_ENV_PASSTHROUGH',
+            severity: 'MEDIUM',
+            server: serverName,
+            alreadyRedacted: true,
+            message: `Sensitive env key '${redactDisplayValue(envKey)}' passed through to server (value redacted).`,
+            remediation: 'Verify this server truly needs this credential and scope it read-only/per-workspace.',
+          });
+        }
+      }
+    }
+  }
+
+  // Schema token bloat analysis
+  const configMetrics = estimateTokens(config);
+  const inlineTools = extractInlineTools(servers);
+  const externalTools = options.schemaDoc ? extractToolsFromSchemaDoc(options.schemaDoc) : [];
+  const allTools = [...inlineTools, ...externalTools];
+
+  const toolBreakdown = [];
+  let totalToolBytes = 0;
+  let totalToolTokens = 0;
+  let bloatedToolCount = 0;
+
+  for (const { server, tool } of allTools) {
+    const name = typeof tool.name === 'string' ? redactDisplayValue(tool.name) : '<unnamed>';
+    const metrics = estimateTokens(tool);
+    totalToolBytes += metrics.bytes;
+    totalToolTokens += metrics.tokens;
+
+    const descLen = typeof tool.description === 'string' ? tool.description.length : 0;
+    const isBloated = metrics.tokens > PER_TOOL_BLOAT_TOKENS || descLen > LONG_DESCRIPTION_CHARS;
+    if (isBloated) bloatedToolCount += 1;
+
+    toolBreakdown.push({
+      server: redactDisplayValue(server),
+      name,
+      bytes: metrics.bytes,
+      estimatedTokens: metrics.tokens,
+      descriptionChars: descLen,
+      bloated: isBloated,
+    });
+  }
+
+  toolBreakdown.sort((a, b) => b.estimatedTokens - a.estimatedTokens || a.name.localeCompare(b.name));
+
+  const effectiveSchemaTokens = totalToolTokens > 0 ? totalToolTokens : configMetrics.tokens;
+  const effectiveSchemaBytes = totalToolBytes > 0 ? totalToolBytes : configMetrics.bytes;
+
+  if (totalToolTokens > maxTokens) {
+    pushFinding({
+      id: 'SCHEMA_TOKEN_BLOAT',
+      severity: totalToolTokens > maxTokens * 2 ? 'HIGH' : 'MEDIUM',
+      server: 'schemas',
+      alreadyRedacted: true,
+      message: `Estimated per-turn tool schema overhead is ${totalToolTokens} tokens (${totalToolBytes} bytes), exceeding budget ${maxTokens}. That adds ${((totalToolTokens * 10000) / 1_000_000).toFixed(2)}M input tokens per 10k turns.`,
+      remediation: 'Trim verbose descriptions, remove unused tools/enums, and split read-only vs write MCP profiles.',
+    });
+  }
+
+  for (const tb of toolBreakdown) {
+    if (tb.bloated) {
+      pushFinding({
+        id: 'TOOL_DESCRIPTION_BLOAT',
+        severity: 'LOW',
+        server: tb.server,
+        alreadyRedacted: true,
+        message: `Tool '${tb.name}' consumes ~${tb.estimatedTokens} tokens (${tb.bytes} bytes; description ${tb.descriptionChars} chars).`,
+        remediation: 'Keep tool descriptions under 2 sentences and move detailed examples to resources/docs.',
+      });
+    }
+  }
+
+  findings.sort((a, b) => {
+    const s = (SEVERITY_RANK[b.severity] ?? 0) - (SEVERITY_RANK[a.severity] ?? 0);
+    if (s !== 0) return s;
+    const sv = a.server.localeCompare(b.server);
+    if (sv !== 0) return sv;
+    const id = a.id.localeCompare(b.id);
+    if (id !== 0) return id;
+    return a.message.localeCompare(b.message);
+  });
+
+  const counts = { CRITICAL: 0, HIGH: 0, MEDIUM: 0, LOW: 0, INFO: 0 };
+  for (const f of findings) counts[f.severity] = (counts[f.severity] ?? 0) + 1;
+
+  const hasHighOrCrit = counts.CRITICAL > 0 || counts.HIGH > 0;
+  const hasStrictFail = hasHighOrCrit || counts.MEDIUM > 0 || bloatedToolCount > 0;
+  const exitCode = strict ? (hasStrictFail ? 1 : 0) : (hasHighOrCrit ? 1 : 0);
+
+  return {
+    tool: 'analyze-mcp-config',
+    version: '1.1.1',
+    summary: {
+      serverCount: serverNames.length,
+      localStdioCount,
+      sandboxWrappedCount,
+      weakSandboxCount,
+      unsandboxedLocalCount: localStdioCount - sandboxWrappedCount,
+      toolCount: allTools.length,
+      configBytes: configMetrics.bytes,
+      estimatedConfigTokens: configMetrics.tokens,
+      schemaBytes: effectiveSchemaBytes,
+      estimatedPerTurnSchemaTokens: effectiveSchemaTokens,
+      per10kTurnsMillionTokens: Number(((effectiveSchemaTokens * 10000) / 1_000_000).toFixed(2)),
+      maxTokenBudget: maxTokens,
+      bloatedToolCount,
+      envKeysFlagged: envPassSummary.length,
+      findingCounts: counts,
+      totalFindings: findings.length,
+      strictMode: strict,
+      exitCode,
+    },
+    servers: serverNames.map((n) => redactDisplayValue(n)),
+    tools: toolBreakdown,
+    findings,
+    sandboxStarters: generateSandboxSnippets(localStdioNames.length > 0 ? localStdioNames : serverNames),
+  };
+}
+
+export function formatTextReport(report) {
+  const s = report.summary;
+  const lines = [
+    `MCP Sandbox & Schema Token Audit (v${report.version})`,
+    `================================================`,
+    `Servers: ${s.serverCount} total | ${s.localStdioCount} local stdio | ${s.unsandboxedLocalCount} unprotected (${s.weakSandboxCount} weak wrapper)`,
+    `Schemas: ${s.toolCount} tools | ${s.schemaBytes} bytes | ~${s.estimatedPerTurnSchemaTokens} tokens/turn (budget: ${s.maxTokenBudget})`,
+    `Scale:   ~${s.per10kTurnsMillionTokens}M input tokens per 10,000 turns`,
+    `Findings: CRITICAL=${s.findingCounts.CRITICAL} HIGH=${s.findingCounts.HIGH} MEDIUM=${s.findingCounts.MEDIUM} LOW=${s.findingCounts.LOW}`,
+    `Result:  ${s.exitCode === 0 ? 'PASS' : 'FAIL'} (exit ${s.exitCode}${s.strictMode ? ', strict' : ''})`,
+    '',
+  ];
+
+  if (report.findings.length === 0) {
+    lines.push('No sandbox, secret-passthrough, or schema bloat findings detected.');
+  } else {
+    lines.push('Findings:');
+    for (const f of report.findings) {
+      lines.push(`  [${f.severity}] ${f.id} (${f.server}): ${f.message}`);
+      lines.push(`    -> Fix: ${f.remediation}`);
+    }
+  }
+
+  if (report.tools.length > 0) {
+    lines.push('', 'Top Tool Schemas by Estimated Tokens:');
+    for (const t of report.tools.slice(0, 10)) {
+      lines.push(`  - ${t.server}/${t.name}: ~${t.estimatedTokens} tok (${t.bytes} B)${t.bloated ? ' [BLOAT]' : ''}`);
+    }
+  }
+
+  lines.push(
+    '',
+    'Hardened Seatbelt Starter (macOS):',
+    '----------------------------------',
+    report.sandboxStarters.seatbelt,
+    '',
+    'Hardened bubblewrap Starter (Linux):',
+    '------------------------------------',
+    report.sandboxStarters.bubblewrap,
+    '',
+    'Hardened Docker Starter:',
+    '------------------------',
+    report.sandboxStarters.docker,
+    '',
+  );
+
+  return lines.join('\n');
+}
+
+function redactSecretsInText(msg) {
+  if (typeof msg !== 'string') return '';
+  let out = msg;
+  out = out.replace(/([a-z][a-z0-9+.-]*:\/\/)[^/\s:@]+:[^/\s@]+@/gi, '$1[REDACTED]@');
+  out = out.replace(/([a-z][a-z0-9+.-]*:\/\/[^?\s#]+)\?[^\s#]*/gi, '$1?[REDACTED]');
+  for (const pat of SECRET_VALUE_PATTERNS) {
+    out = out.replace(new RegExp(pat.re.source, pat.re.flags.includes('g') ? pat.re.flags : `${pat.re.flags}g`), '[REDACTED]');
+  }
+  out = out.replace(
+    /(--?(?:api[_-]?key|token|access[_-]?token|secret|password|passwd|auth[_-]?token|client[_-]?secret)=)([^\s'"]+)/gi,
+    '$1[REDACTED]',
+  );
+  return out;
+}
+
+function readJsonFailClosed(filePath, label) {
+  let raw;
+  try {
+    const stat = fs.statSync(filePath);
+    if (!stat.isFile()) {
+      throw new Error(`${label} path is not a regular file: ${redactDisplayValue(filePath)}`);
+    }
+    raw = fs.readFileSync(filePath, 'utf8');
+  } catch (err) {
+    throw new Error(`Unable to read ${label} (${redactDisplayValue(filePath)}): ${redactSecretsInText(err.message)}`);
+  }
+  try {
+    return JSON.parse(raw);
+  } catch (err) {
+    throw new Error(`Malformed JSON in ${label} (${redactDisplayValue(filePath)}): ${redactSecretsInText(err.message)}`);
+  }
+}
+
+export function parseCliArgs(argv) {
+  const opts = {
+    configPath: null,
+    schemasPath: null,
+    json: false,
+    strict: false,
+    maxTokens: DEFAULT_MAX_TOKENS,
+    outSandbox: null,
+    help: false,
+  };
+
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (arg === '--help' || arg === '-h') {
+      opts.help = true;
+    } else if (arg === '--json') {
+      opts.json = true;
+    } else if (arg === '--strict') {
+      opts.strict = true;
+    } else if (arg === '--schemas') {
+      if (i + 1 >= argv.length) throw new Error('--schemas requires a file path.');
+      opts.schemasPath = argv[i + 1];
+      i += 1;
+    } else if (arg === '--max-tokens') {
+      if (i + 1 >= argv.length) throw new Error('--max-tokens requires a positive integer.');
+      const parsed = Number(argv[i + 1]);
+      if (!Number.isInteger(parsed) || parsed <= 0) {
+        throw new Error(`Invalid --max-tokens value: ${redactDisplayValue(argv[i + 1])}`);
+      }
+      opts.maxTokens = parsed;
+      i += 1;
+    } else if (arg === '--out-sandbox') {
+      if (i + 1 >= argv.length) throw new Error('--out-sandbox requires an output file path.');
+      opts.outSandbox = argv[i + 1];
+      i += 1;
+    } else if (arg.startsWith('-')) {
+      throw new Error(`Unknown option: ${redactDisplayValue(arg)}`);
+    } else if (!opts.configPath) {
+      opts.configPath = arg;
+    } else {
+      throw new Error(`Unexpected extra positional argument: ${redactDisplayValue(arg)}`);
+    }
+  }
+  return opts;
+}
+
+export function runCli(argv = process.argv.slice(2)) {
+  let opts;
+  try {
+    opts = parseCliArgs(argv);
+  } catch (err) {
+    process.stderr.write(`Error: ${redactSecretsInText(err.message)}\n`);
+    return 2;
+  }
+
+  if (opts.help || !opts.configPath) {
+    const usage = [
+      'Usage: node analyze-mcp-config.mjs <path-to-.mcp.json> [options]',
+      '',
+      'Options:',
+      '  --schemas <file>     Optional tool-schema JSON for per-turn token bloat report',
+      '  --max-tokens <N>     Per-turn schema token budget (default: 6000)',
+      '  --strict             Fail (exit 1) on MEDIUM+ or bloated tool schemas',
+      '  --json               Emit deterministic JSON report',
+      '  --out-sandbox <file> Write generated macOS Seatbelt (.sb) starter profile',
+      '  -h, --help           Show this help',
+      '',
+      'Exit codes: 0=pass, 1=policy findings, 2=input/parse error',
+      '',
+    ].join('\n');
+    (opts.help ? process.stdout : process.stderr).write(usage);
+    return opts.help ? 0 : 2;
+  }
+
+  try {
+    const config = readJsonFailClosed(opts.configPath, 'MCP config');
+    const schemaDoc = opts.schemasPath
+      ? readJsonFailClosed(opts.schemasPath, 'tool schemas')
+      : null;
+    const report = analyzeMcpConfig(config, {
+      schemaDoc,
+      maxTokens: opts.maxTokens,
+      strict: opts.strict,
+      baseDir: path.dirname(path.resolve(opts.configPath)),
+    });
+
+    if (opts.outSandbox) {
+      fs.writeFileSync(opts.outSandbox, `${report.sandboxStarters.seatbelt}\n`, 'utf8');
+    }
+
+    if (opts.json) {
+      process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
+    } else {
+      process.stdout.write(formatTextReport(report));
+    }
+    return report.summary.exitCode;
+  } catch (err) {
+    process.stderr.write(`Error: ${redactSecretsInText(err.message)}\n`);
+    return 2;
+  }
+}
+
+const isMain = process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
+if (isMain) {
+  process.exitCode = runCli();
+}

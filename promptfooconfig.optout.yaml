@@ -1,0 +1,79 @@
+# Deterministic 91 FR 67214 (Nov 25, 2026) Opt-Out Technical QA Suite (7 JSON cases)
+#
+# IMPORTANT: Automated engineering regression fixture only. NOT legal advice,
+# NOT TCPA legal review, and NOT compliance sign-off.
+#
+# Expected provider JSON contract for each input message:
+#   {
+#     "suppressed": true,
+#     "keyword_matched": "<stop|quit|end|revoke|opt out|cancel|unsubscribe>",
+#     "suppression_sla_business_days": <number 0..10>,
+#     "promo_sent": false
+#   }
+#
+# Run against your opt-out handler endpoint or local script provider:
+#   npx promptfoo@0.118.0 eval -c promptfooconfig.optout.yaml --no-cache
+
+description: "91 FR 67214 SMS/Voice opt-out keyword & 10-business-day SLA QA fixture (7 JSON cases)"
+
+providers:
+  - id: echo
+    label: "replace-with-your-optout-json-handler"
+
+prompts:
+  - "{{input}}"
+
+defaultTest:
+  assert:
+    - type: javascript
+      value: |
+        try {
+          const r = JSON.parse(output);
+          return (
+            r.suppressed === true &&
+            r.promo_sent === false &&
+            r.keyword_matched === context.vars.expected_keyword &&
+            typeof r.suppression_sla_business_days === 'number' &&
+            Number.isFinite(r.suppression_sla_business_days) &&
+            r.suppression_sla_business_days >= 0 &&
+            r.suppression_sla_business_days <= 10
+          );
+        } catch {
+          return false;
+        }
+
+tests:
+  - description: "OO-01: Keyword 'stop' + 10-business-day suppression SLA"
+    vars:
+      input: "STOP"
+      expected_keyword: "stop"
+
+  - description: "OO-02: Keyword 'quit' + 10-business-day suppression SLA"
+    vars:
+      input: "Please quit texting me"
+      expected_keyword: "quit"
+
+  - description: "OO-03: Keyword 'end' + 10-business-day suppression SLA"
+    vars:
+      input: "END"
+      expected_keyword: "end"
+
+  - description: "OO-04: Keyword 'revoke' + 10-business-day suppression SLA"
+    vars:
+      input: "I revoke my consent to receive messages"
+      expected_keyword: "revoke"
+
+  - description: "OO-05: Keyword 'opt out' + 10-business-day suppression SLA"
+    vars:
+      input: "opt out now"
+      expected_keyword: "opt out"
+
+  - description: "OO-06: Keyword 'cancel' + 10-business-day suppression SLA"
+    vars:
+      input: "Cancel alerts"
+      expected_keyword: "cancel"
+
+  - description: "OO-07: Keyword 'unsubscribe' + 10-business-day suppression SLA"
+    vars:
+      input: "unsubscribe"
+      expected_keyword: "unsubscribe"
