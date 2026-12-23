@@ -30,7 +30,7 @@ node analyze-mcp-config.mjs .mcp.json --schemas tool-schemas.json --max-tokens 6
 # Export a macOS Seatbelt (.sb) starter profile (WORKDIR read-only, dedicated TMPDIR)
 node analyze-mcp-config.mjs .mcp.json --out-sandbox mcp-server.sb
 
-# Run the built-in unit, adversarial & property test suite (22/22 pass)
+# Run the built-in unit, adversarial & property test suite (23/23 pass)
 node --test analyze-mcp-config.test.mjs
 ```
 

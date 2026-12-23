@@ -463,30 +463,33 @@ function extractDockerInner(args) {
     '-m', '--cpus', '--pids-limit', '--security-opt', '--cap-add', '--cap-drop',
     '--tmpfs', '--entrypoint', '--label', '-l', '--platform', '--pull',
   ]);
-  let i = 0;
-  if (args[0] === 'run') i = 1;
-  else return { image: null, innerCmd: null, innerArgs: [] };
+  if (args[0] !== 'run') {
+    const ddIdx = args.indexOf('--');
+    return { image: null, innerCmd: null, innerArgs: [], outerEnd: ddIdx === -1 ? args.length : ddIdx };
+  }
+  let i = 1;
   while (i < args.length) {
     const a = args[i];
     if (a === '--') {
+      const outerEnd = i;
       i += 1;
-      break;
+      const image = args[i] || null;
+      return { image, innerCmd: args[i + 1] || null, innerArgs: args.slice(i + 2), outerEnd };
     }
     if (valueFlags.has(a)) {
       i += 2;
       continue;
     }
-    if (a.startsWith('-')) {
+    if (a.startsWith('-') || /^seccomp[=:]unconfined$/i.test(a)) {
       i += 1;
       continue;
     }
     const image = a;
     const innerCmd = args[i + 1] || null;
     const innerArgs = args.slice(i + 2);
-    return { image, innerCmd, innerArgs };
+    return { image, innerCmd, innerArgs, outerEnd: i };
   }
-  const image = args[i] || null;
-  return { image, innerCmd: args[i + 1] || null, innerArgs: args.slice(i + 2) };
+  return { image: null, innerCmd: null, innerArgs: [], outerEnd: args.length };
 }
 
 function extractBwrapInner(args) {
@@ -1031,8 +1034,13 @@ export function analyzeMcpConfig(config, options = {}) {
   }
 
   function inspectSeatbeltPolicyText(serverName, policyText, sourceLabel) {
+    // Strip SBPL ';' line comments while preserving quoted string literals.
+    const strippedPolicy = String(policyText || '').replace(
+      /"(?:\\.|[^"\\])*"|;[^\n]*/g,
+      (m) => (m[0] === ';' ? '' : m),
+    );
     let weak = false;
-    if (/\(\s*allow\s+default\s*\)/i.test(policyText)) {
+    if (/\(\s*allow\s+default\s*\)/i.test(strippedPolicy)) {
       weak = true;
       pushFinding({
         id: 'WEAK_SANDBOX_CONFIG',
@@ -1043,7 +1051,7 @@ export function analyzeMcpConfig(config, options = {}) {
         remediation: 'Start Seatbelt profiles with (deny default) and allowlist only minimal read-only paths.',
       });
     }
-    if (/\(\s*allow\s+network(?:\*|-\w+)?\s*\)/i.test(policyText)) {
+    if (/\(\s*allow\s+(?:[\w*-]+\s+)*network(?:\*|-[\w*-]+)?(?=[)\s])/i.test(strippedPolicy)) {
       weak = true;
       pushFinding({
         id: 'WEAK_SANDBOX_CONFIG',
@@ -1054,7 +1062,7 @@ export function analyzeMcpConfig(config, options = {}) {
         remediation: 'Deny network-inbound, network-bind, and network-outbound unless explicitly scoped.',
       });
     }
-    if (/\(\s*allow\s+file-write\*\s*(?:\(\s*subpath\s+"\/"\s*\))?\s*\)/i.test(policyText)) {
+    if (/\(\s*allow\s+file-write\*\s*(?:\(\s*subpath\s+"\/"\s*\))?\s*\)/i.test(strippedPolicy)) {
       weak = true;
       pushFinding({
         id: 'WEAK_SANDBOX_CONFIG',
@@ -1072,9 +1080,11 @@ export function analyzeMcpConfig(config, options = {}) {
     let weak = scanOuterWrapperArgs(serverName, args);
 
     if (cmdBase === 'docker' || cmdBase === 'podman') {
-      const hasNetNone = args.some((a, i) => a === '--network=none' || a === '--net=none' || ((a === '--network' || a === '--net') && args[i + 1] === 'none'));
-      const hasReadOnly = args.includes('--read-only');
-      const hasCapDropAll = args.some((a, i) => a.toLowerCase() === '--cap-drop=all' || (a === '--cap-drop' && (args[i + 1] || '').toLowerCase() === 'all'));
+      const dockerInfo = extractDockerInner(args);
+      const outerArgs = args.slice(0, dockerInfo.outerEnd);
+      const hasNetNone = outerArgs.some((a, i) => a === '--network=none' || a === '--net=none' || ((a === '--network' || a === '--net') && outerArgs[i + 1] === 'none'));
+      const hasReadOnly = outerArgs.includes('--read-only');
+      const hasCapDropAll = outerArgs.some((a, i) => a.toLowerCase() === '--cap-drop=all' || (a === '--cap-drop' && (outerArgs[i + 1] || '').toLowerCase() === 'all'));
 
       if (!hasNetNone) {
         weak = true;
@@ -1110,13 +1120,12 @@ export function analyzeMcpConfig(config, options = {}) {
         });
       }
 
-      // Flag --cap-add and seccomp=unconfined even when --cap-drop=ALL is present
-      for (let i = 0; i < args.length; i += 1) {
-        const a = args[i];
-        if (a === '--') break;
+      // Flag --cap-add and seccomp=unconfined even when --cap-drop=ALL is present (outer flags only, before IMAGE)
+      for (let i = 0; i < outerArgs.length; i += 1) {
+        const a = outerArgs[i];
         const lower = a.toLowerCase();
         if (lower === '--cap-add' || lower.startsWith('--cap-add=')) {
-          const nextArg = args[i + 1] || '';
+          const nextArg = outerArgs[i + 1] || '';
           const capVal = lower.startsWith('--cap-add=')
             ? a.slice('--cap-add='.length)
             : (nextArg && !nextArg.startsWith('-') ? nextArg : '');
@@ -1130,14 +1139,14 @@ export function analyzeMcpConfig(config, options = {}) {
             message: `Container wrapper '${cmdBase}' re-enables Linux capability via '--cap-add=${redactDisplayValue(capVal || '<missing>')}' even when '--cap-drop=ALL' is present.`,
             remediation: 'Remove --cap-add unless a specific non-privileged capability is strictly required.',
           });
-        } else if (lower === '--security-opt' && /^seccomp[=:]unconfined$/i.test(args[i + 1] || '')) {
+        } else if (lower === '--security-opt' && /^seccomp[=:]unconfined$/i.test(outerArgs[i + 1] || '')) {
           weak = true;
           pushFinding({
             id: 'WEAK_SANDBOX_CONFIG',
             severity: 'HIGH',
             server: serverName,
             alreadyRedacted: true,
-            message: `Container wrapper '${cmdBase}' disables seccomp syscall filtering ('--security-opt ${redactDisplayValue(args[i + 1])}').`,
+            message: `Container wrapper '${cmdBase}' disables seccomp syscall filtering ('--security-opt ${redactDisplayValue(outerArgs[i + 1])}').`,
             remediation: 'Remove seccomp=unconfined and keep the default or stricter seccomp profile.',
           });
           i += 1;
@@ -1154,14 +1163,14 @@ export function analyzeMcpConfig(config, options = {}) {
         }
       }
 
-      // Parse -v / --volume / --mount
-      for (let i = 0; i < args.length; i += 1) {
-        const a = args[i];
+      // Parse -v / --volume / --mount (outer options only)
+      for (let i = 0; i < outerArgs.length; i += 1) {
+        const a = outerArgs[i];
         let hostPath = null;
-        if (a === '-v' || a === '--volume') hostPath = parseDockerVolumeHostPath(args[i + 1]);
+        if (a === '-v' || a === '--volume') hostPath = parseDockerVolumeHostPath(outerArgs[i + 1]);
         else if (a.startsWith('--volume=')) hostPath = parseDockerVolumeHostPath(a.slice('--volume='.length));
         else if (a.startsWith('-v=')) hostPath = parseDockerVolumeHostPath(a.slice(3));
-        else if (a === '--mount') hostPath = parseDockerMountHostPath(args[i + 1]);
+        else if (a === '--mount') hostPath = parseDockerMountHostPath(outerArgs[i + 1]);
         else if (a.startsWith('--mount=')) hostPath = parseDockerMountHostPath(a.slice('--mount='.length));
 
         if (hostPath) {
@@ -1190,7 +1199,7 @@ export function analyzeMcpConfig(config, options = {}) {
         }
       }
 
-      const { image, innerCmd, innerArgs } = extractDockerInner(args);
+      const { image, innerCmd, innerArgs } = dockerInfo;
       if (image && !image.includes('@sha256:') && (image.endsWith(':latest') || !image.includes(':'))) {
         pushFinding({
           id: 'UNPINNED_IMAGE_DIGEST',

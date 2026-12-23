@@ -664,3 +664,54 @@ test('22. [DEC-144 P2-1d] server object keys with secrets are redacted before sa
   assert.equal(directSnippets.seatbelt.includes('beta;inject'), false);
   assert.equal(directSnippets.seatbelt.includes('beta_inject'), true);
 });
+
+test('23. [P2-B2] Seatbelt ignores SBPL comments while catching filtered/multi-op network rules, and Docker stops outer cap scan at IMAGE', () => {
+  withTempDir((dir) => {
+    const commentedProf = path.join(dir, 'commented.sb');
+    fs.writeFileSync(
+      commentedProf,
+      '(version 1)\n(deny default)\n;; (allow default)\n;; (allow network*)\n(deny network-inbound)\n(deny network-outbound)\n',
+      'utf8',
+    );
+    const filteredWildcard = path.join(dir, 'filtered.sb');
+    fs.writeFileSync(
+      filteredWildcard,
+      '(version 1)\n(deny default)\n(allow network* (remote ip "localhost:8080"))\n',
+      'utf8',
+    );
+
+    const report = analyzeMcpConfig(
+      {
+        mcpServers: {
+          commentedOnly: {
+            command: 'sandbox-exec',
+            args: ['-f', 'commented.sb', 'node', 'srv.js'],
+          },
+          filteredNet: {
+            command: 'sandbox-exec',
+            args: ['-f', 'filtered.sb', 'node', 'srv.js'],
+          },
+          multiOpNet: {
+            command: 'sandbox-exec',
+            args: ['-p', '(version 1)(deny default)(allow process-fork network*)', 'node', 'srv.js'],
+          },
+          dockerInnerCapArg: {
+            command: 'docker',
+            args: [
+              'run', '--rm', '-i', '--network=none', '--read-only', '--cap-drop=ALL',
+              '-v', '/srv/docs:/workspace:ro',
+              'ghcr.io/example/mcp@sha256:abcdef0123456789',
+              'node', 'srv.js', '--cap-add=foo', 'seccomp=unconfined',
+            ],
+          },
+        },
+      },
+      { baseDir: dir },
+    );
+
+    assert.equal(report.findings.some((f) => f.server === 'commentedOnly' && f.id === 'WEAK_SANDBOX_CONFIG'), false);
+    assert.equal(report.findings.some((f) => f.server === 'filteredNet' && f.id === 'WEAK_SANDBOX_CONFIG' && f.severity === 'HIGH'), true);
+    assert.equal(report.findings.some((f) => f.server === 'multiOpNet' && f.id === 'WEAK_SANDBOX_CONFIG' && f.severity === 'HIGH'), true);
+    assert.equal(report.findings.some((f) => f.server === 'dockerInnerCapArg' && f.id === 'WEAK_SANDBOX_CONFIG'), false);
+  });
+});
