@@ -11,8 +11,11 @@
 #     "promo_sent": false
 #   }
 #
-# Run against your opt-out handler endpoint or local script provider:
+# Run against your opt-out handler endpoint or local script provider (pinned 0.118.0; works on 0.128.0+):
 #   npx promptfoo@0.118.0 eval -c promptfooconfig.optout.yaml --no-cache
+#
+# NOTE: providers below uses `echo` as a placeholder, so assertions intentionally
+# fail (exit 100) until replaced with your real JSON opt-out handler.
 
 description: "91 FR 67214 SMS/Voice opt-out keyword & 10-business-day SLA QA fixture (7 JSON cases)"
 

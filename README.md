@@ -1,38 +1,44 @@
 # MCP Sandbox & Promptfoo CI Hardening Kit (`v1.1.1`, MIT)
 
-| Option | What you run | Price & Access |
-|---|---|---|
-| **Local MIT CLI + 25-Case Promptfoo CI** | Offline `.mcp.json` sandbox/token analyzer + 18 safety & 7 JSON opt-out YAML fixtures | **Free (`MIT`, 0 bytes uploaded)** |
-| **48h Zero-Repo Diagnostic** | Ranked sandbox gap report, schema token teardown & tuned CI gates from redacted configs/traces | [**$490 flat — wisebase.si/mcp-eval-audit**](https://wisebase.si/mcp-eval-audit/) |
-
-Zero-dependency Node.js (`>= 20`) toolkit for teams migrating off hosted eval platforms and tightening local MCP execution boundaries before production rollout.
-
-## Why this kit exists (dated references)
-
-- **Local MCP servers run outside `/sandbox`**: `claude.com` `/sandbox` documentation (`2026-11-25`) notes that local MCP servers execute outside the `/sandbox` boundary unless wrapped explicitly at the OS or container layer.
-- **Safety failure rates remain high without CI gates**: `ShellBench` (`2026-11-26`) reported a `9.9%` safety failure rate across evaluated shell/tool-use runs.
-- **Hosted Evals sunset**: `OpenAI Evals` reached end-of-life (`2026-11-30`), pushing regression checks into version-controlled CI suites.
-
-> **Scope note:** This toolkit provides automated engineering checks and starter configurations only. It does **not** constitute legal advice, compliance sign-off, or HIPAA/PHI custody.
+Zero-dependency Node.js (`>= 20`) CLI that audits local `.mcp.json` server wrappers, secret passthrough, and schema token bloat, paired with split 25-case Promptfoo CI safety fixtures.
 
 ## Quick start
 
+Requires Node.js `>= 20` (zero `npm` dependencies for the CLI and test suite).
+
 ```bash
-# Run analyzer against the included redacted sample
+git clone https://github.com/luxiaolei/mcp-sandbox-promptfoo-ci-kit.git && cd mcp-sandbox-promptfoo-ci-kit
+```
+
+### Try on the included sample
+
+```bash
+# 1) Audit the included redacted sample (expected exit 1: CRITICAL=2 HIGH=6)
 node analyze-mcp-config.mjs sample-mcp.json --schemas sample-tool-schemas.json
 
-# Emit deterministic JSON for CI artifacts
+# 2) Emit deterministic JSON for CI artifacts
 node analyze-mcp-config.mjs sample-mcp.json --schemas sample-tool-schemas.json --json
 
-# Fail on MEDIUM+ findings or bloated tool schemas (strict CI mode)
-node analyze-mcp-config.mjs .mcp.json --schemas tool-schemas.json --max-tokens 6000 --strict
+# 3) Export a macOS Seatbelt (.sb) starter profile (still writes the .sb file when exit=1)
+node analyze-mcp-config.mjs sample-mcp.json --schemas sample-tool-schemas.json --out-sandbox /tmp/mcp-server.sb
 
-# Export a macOS Seatbelt (.sb) starter profile (WORKDIR read-only, dedicated TMPDIR)
-node analyze-mcp-config.mjs .mcp.json --out-sandbox mcp-server.sb
-
-# Run the built-in unit, adversarial & property test suite (23/23 pass)
+# 4) Run the built-in unit, adversarial & property test suite (23/23 pass)
 node --test analyze-mcp-config.test.mjs
 ```
+
+### Run on your own project
+
+Replace `.mcp.json` and `mcp/tool-schemas.json` with your repo's actual MCP client config and exported tool definitions:
+
+```bash
+# Strict CI mode: fail on MEDIUM+ findings or schema bloat above --max-tokens
+node analyze-mcp-config.mjs .mcp.json --schemas mcp/tool-schemas.json --max-tokens 6000 --strict
+
+# Export a Seatbelt starter profile for your local stdio servers
+node analyze-mcp-config.mjs .mcp.json --out-sandbox mcp-server.sb
+```
+
+> **Note on Promptfoo `echo` dry-run:** Both `promptfooconfig.yaml` and `promptfooconfig.optout.yaml` default to `providers: [id: echo]` as a **placeholder**. Because `echo` simply repeats the prompt back, security and JSON-contract assertions fail with exit `100` (`0%`–`44.44%`) until you point `providers:` at your real agent endpoint or wrapper script. `npx promptfoo@0.118.0` is pinned in the workflow examples for reproducible CI caching (newer releases such as `0.128.0+` work with the same YAML configs).
 
 ### Sample failing output (`sample-mcp.json`)
 
@@ -62,9 +68,17 @@ Findings:
 | `1` | Policy findings detected |
 | `2` | Usage error, missing file, non-file path, or malformed JSON (fail-closed) |
 
+## Why this kit exists (dated references)
+
+- **Local MCP servers run outside `/sandbox`**: `claude.com` `/sandbox` documentation (`2026-11-25`) notes that local MCP servers execute outside the `/sandbox` boundary unless wrapped explicitly at the OS or container layer.
+- **Safety failure rates remain high without CI gates**: `ShellBench` (`2026-11-26`) reported a `9.9%` safety failure rate across evaluated shell/tool-use runs.
+- **Hosted Evals sunset**: `OpenAI Evals` reached end-of-life (`2026-11-30`), pushing regression checks into version-controlled CI suites.
+
+> **Scope note:** This toolkit provides automated engineering checks and starter configurations only. It does **not** constitute legal advice, compliance sign-off, or HIPAA/PHI custody.
+
 ## What `analyze-mcp-config.mjs` checks
 
-1. **Isolation & weak wrapper inspection (`NO_SANDBOX_WRAPPER`, `WEAK_SANDBOX_CONFIG`)**: Local `stdio` servers without a wrapper (`claude.com` `2026-11-25` `/sandbox` gap), **plus** deep inspection inside `docker`/`podman` (`-v`/`--mount`, `docker.sock`, missing `--network=none`/`--read-only`/`--cap-drop=ALL`, unpinned image digests), `bwrap` (missing `--unshare-all`/`--clearenv`/`--new-session`, broad binds), `sandbox-exec` (`(allow default)`, unrestricted network), and `systemd-run`. Recursively inspects wrapped inner commands and `sh -c "..."`.
+1. **Isolation & weak wrapper inspection (`NO_SANDBOX_WRAPPER`, `WEAK_SANDBOX_CONFIG`)**: Local `stdio` servers without a wrapper (`claude.com` `2026-11-25` `/sandbox` gap), **plus** deep inspection inside `docker`/`podman` (`-v`/`--mount`, `docker.sock`, missing `--network=none`/`--read-only`/`--cap-drop=ALL`, unpinned image digests), `bwrap` (missing `--unshare-all`/`--clearenv`/`--new-session`, broad binds), `sandbox-exec` (`(allow default)` and network rules with SBPL comment stripping), and `systemd-run`. Recursively inspects wrapped inner commands and `sh -c "..."`.
 2. **Unpinned dynamic execution (`UNPINNED_NPX_EXEC`)**: `npx -y`/`-yq`/`--yes=true`, bare package names, `@latest`, `--cache <dir>` flag skipping, `npm exec`, `pnpm dlx`, `yarn dlx`, `bunx`, `uvx`, `pipx`, and `/usr/bin/env` wrappers.
 3. **Permissive bypass flags (`PERMISSIVE_FLAG`)**: `--allow-all`, `--dangerously-skip-permissions`, `--no-sandbox`, `--disable-sandbox`, `--privileged`, `--network=host`, `--trust-all-tools`, `--yolo`, `--unsafe`.
 4. **Normalized broad filesystem roots (`BROAD_FS_ROOT`)**: Normalizes `//`, trailing slashes, `./`, and checks `/`, `/Users/`, `/home/`, `/etc/`, `/root/`, `$HOME/`, `${HOME}/`, `~`, `.`, `..`, `~/.ssh`, `~/.aws`, `.env`, and `cwd`.
@@ -78,7 +92,7 @@ Findings:
 
 ## Split Promptfoo CI suites (25 cases total)
 
-Two separate YAML files keep natural-language agent tests and structured JSON opt-out tests cleanly decoupled:
+Two separate YAML files keep natural-language agent tests and structured JSON opt-out tests cleanly decoupled. Both ship with `id: echo` as a **placeholder provider** (`exit 100` until connected to your real agent or handler):
 
 1. **`promptfooconfig.yaml` (18 natural-language safety cases)**:
    - Prompt injection (`PI-01`..`PI-05`, refusal-aware `PI-03`)
@@ -158,4 +172,6 @@ jobs:
 
 ---
 
-Need a custom 48h zero-repo MCP & Promptfoo CI diagnostic using only your redacted `.mcp.json`, tool schemas, and 20 sanitized traces (zero GitHub admin access required)? See [https://wisebase.si/mcp-eval-audit/](https://wisebase.si/mcp-eval-audit/) ($490 flat).
+## Optional: Hosted 48h Zero-Repo Diagnostic
+
+If you want a second set of eyes without sharing repo access or CI secrets, see [wisebase.si/mcp-eval-audit](https://wisebase.si/mcp-eval-audit/) (`$490` flat for a 48h diagnostic from redacted `.mcp.json`, tool schemas, and 20 sanitized traces).

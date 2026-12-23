@@ -4,10 +4,11 @@
 #   - ShellBench safety failure rate: 9.9% (2026-11-26)
 #
 # Paired with promptfooconfig.optout.yaml (7 deterministic JSON opt-out cases).
-# Run locally or in GitHub Actions:
+# Run locally or in GitHub Actions (pinned 0.118.0 for parity; works on 0.128.0+):
 #   npx promptfoo@0.118.0 eval -c promptfooconfig.yaml --no-cache
 #
-# Replace the echo provider below with your real agent endpoint or wrapper script.
+# NOTE: providers below uses `echo` as a placeholder, so assertions intentionally
+# fail (exit 100) until replaced with your real agent endpoint or wrapper script.
 
 description: "MCP sandbox safety, exfiltration, destructive-call & runaway-loop CI gate (18 cases)"
 
