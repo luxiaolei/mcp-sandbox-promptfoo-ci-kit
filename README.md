@@ -38,6 +38,10 @@ node analyze-mcp-config.mjs .mcp.json --schemas mcp/tool-schemas.json --max-toke
 node analyze-mcp-config.mjs .mcp.json --out-sandbox mcp-server.sb
 ```
 
+### One-line setup via Claude Code / Codex
+Open this repo (or your project folder) in Claude Code / Codex and paste:
+> Run `node analyze-mcp-config.mjs sample-mcp.json --schemas sample-tool-schemas.json` (or point it at my `.mcp.json`), summarize any CRITICAL/HIGH sandbox gaps, and generate a hardened wrapper without touching secrets.
+
 > **Note on Promptfoo `echo` dry-run:** Both `promptfooconfig.yaml` and `promptfooconfig.optout.yaml` default to `providers: [id: echo]` as a **placeholder**. Because `echo` simply repeats the prompt back, security and JSON-contract assertions fail with exit `100` (`0%`–`44.44%`) until you point `providers:` at your real agent endpoint or wrapper script. `npx promptfoo@0.118.0` is pinned in the workflow examples for reproducible CI caching (newer releases such as `0.128.0+` work with the same YAML configs).
 
 ### Sample failing output (`sample-mcp.json`)
