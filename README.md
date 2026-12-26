@@ -22,7 +22,7 @@ node analyze-mcp-config.mjs sample-mcp.json --schemas sample-tool-schemas.json -
 # 3) Export a macOS Seatbelt (.sb) starter profile (still writes the .sb file when exit=1)
 node analyze-mcp-config.mjs sample-mcp.json --schemas sample-tool-schemas.json --out-sandbox /tmp/mcp-server.sb
 
-# 4) Run the built-in unit, adversarial & property test suite (23/23 pass)
+# 4) Run the built-in unit, adversarial & property test suite (30/30 pass)
 node --test analyze-mcp-config.test.mjs
 ```
 
