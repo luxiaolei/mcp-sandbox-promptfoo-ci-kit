@@ -67,23 +67,25 @@ const UNSAFE_FLAGS = [
   { flag: '--unsafe', severity: 'HIGH', reason: 'Enables unguarded execution behavior.' },
 ];
 
-const NPX_VALUE_FLAGS = new Set([
-  '--cache',
-  '-c',
-  '--call',
-  '--package',
-  '-p',
-  '--prefix',
-  '--userconfig',
-  '--registry',
-  '--node-options',
-  '--shell',
+const JS_RUNNER_VALUES = new Set([
+  '--cache', '--cache-dir', '-c', '--call', '--package', '--prefix', '--userconfig',
+  '--registry', '--node-options', '--shell', '--script-shell', '--loglevel', '--workspace',
+  '-w', '--cwd', '--dir', '-C', '--config', '--allow-build', '--filter', '--store-dir',
+  '--proxy', '--https-proxy', '--user-agent', '--tag', '--otp',
+]);
+const PY_RUNNER_VALUES = new Set([
+  '--from', '--spec', '-p', '--python', '--python-version', '--pip-args', '--index',
+  '--index-url', '-i', '--extra-index-url', '--default-index', '--index-strategy',
+  '--cache-dir', '--directory', '--project', '--config-file', '--with', '--with-requirements',
+  '--with-editable', '--find-links', '-f', '--exclude-newer', '--resolution', '--prerelease',
+  '--link-mode', '--backend', '--fetch-python',
 ]);
 
 const SENSITIVE_ENV_KEY_RE = /(API_KEY|SECRET|TOKEN|PASSWORD|PASSWD|\bPASS\b|_PASS$|PRIVATE_KEY|CREDENTIAL|ACCESS_KEY|CLIENT_SECRET|AUTH_KEY|SESSION_KEY|DATABASE_URL|DSN|WEBHOOK_SECRET|SIGNING_KEY)/i;
 const SENSITIVE_HEADER_KEY_RE = /^(authorization|proxy-authorization|cookie|set-cookie|x-api-key|api-key|x-auth-token|x-access-token|x-secret|private-token)$/i;
-const SENSITIVE_QUERY_PARAM_RE = /(?:^|&)(api[_-]?key|token|access[_-]?token|auth|secret|password|passwd|key|sig|signature)=([^&]+)/i;
-const SECRET_ARG_FLAG_RE = /^(--?(?:api[_-]?key|token|access[_-]?token|secret|password|passwd|auth[_-]?token|client[_-]?secret))=(.+)$/i;
+const SENSITIVE_QUERY_PARAM_RE = /(?:^|[?&#])(?:api[_-]?key|token|access[_-]?token|auth|secret|password|passwd|key|sig|signature)=[^&#]+/i;
+const SECRET_ARG_FLAG_RE = /^(--?(?:api[_-]?key|token|access[_-]?token|secret|password|passwd|auth[_-]?token|client[_-]?secret))(?:=([\s\S]*))?$/i;
+const SENSITIVE_ASSIGNMENT_RE = /(?:api[_-]?key|token|auth(?:orization)?|secret|password|passwd|cookie|signature)\s*(?:[:=]|\s+(?=\S))/i;
 
 const SECRET_VALUE_PATTERNS = [
   { label: 'OpenAI-style key', re: /\bsk-(?:proj-|live-|test-)?[A-Za-z0-9_-]{16,}\b/ },
@@ -127,13 +129,48 @@ const PLACEHOLDER_VALUE_RE = /^(REDACTED|CHANGEME|YOUR_|REPLACE_ME|<|\.\.\.|EXAM
  * Deterministic UTF-8 byte & token heuristic.
  */
 export function estimateTokens(value) {
-  const serialized = typeof value === 'string' ? value : JSON.stringify(value ?? '');
+  let serialized;
+  try {
+    serialized = typeof value === 'string' ? value : JSON.stringify(value ?? '');
+  } catch (err) {
+    if (!(err instanceof RangeError)) throw err;
+    return measureDeepJson(value);
+  }
   const bytes = Buffer.byteLength(serialized, 'utf8');
-  return {
-    bytes,
-    chars: serialized.length,
-    tokens: Math.ceil(bytes / 4),
+  return { bytes, chars: serialized.length, tokens: Math.ceil(bytes / 4) };
+}
+
+// JSON.parse accepts deeper documents than JSON.stringify on some Node versions.
+// Count compact JSON punctuation and escaped scalar values without recursing.
+function measureDeepJson(value) {
+  let bytes = 0;
+  let chars = 0;
+  const pending = [value];
+  const count = (s) => {
+    bytes += Buffer.byteLength(s);
+    chars += s.length;
   };
+  while (pending.length) {
+    const item = pending.pop();
+    if (item === null || typeof item !== 'object') {
+      count(JSON.stringify(item));
+      continue;
+    }
+    const keys = Object.keys(item);
+    const array = Array.isArray(item);
+    const punctuation = 2 + Math.max(0, keys.length - 1) + (array ? 0 : keys.length);
+    bytes += punctuation;
+    chars += punctuation;
+    for (const key of keys) {
+      if (!array) count(JSON.stringify(key));
+      pending.push(item[key]);
+    }
+  }
+  return { bytes, chars, tokens: Math.ceil(bytes / 4) };
+}
+
+function compareText(a, b) {
+  return a < b ? -1 : a > b ? 1 : 0;
 }
 
 function isPlainObject(v) {
@@ -144,66 +181,60 @@ function baseCommandName(cmd) {
   if (typeof cmd !== 'string') return '';
   const trimmed = cmd.trim();
   if (!trimmed) return '';
-  return path.basename(trimmed).toLowerCase();
+  return path.win32.basename(trimmed).toLowerCase();
 }
 
 function isEnvPlaceholder(val) {
   return /^\$\{[A-Za-z_][A-Za-z0-9_]*\}$/.test(val) || /^\$[A-Za-z_][A-Za-z0-9_]*$/.test(val);
 }
 
-/**
- * Scrubs any credential patterns, URL userinfo, query params, and long secrets
- * from ANY string before it is emitted in stdout, stderr, or JSON reports.
- */
+// Decode percent escapes for detection only. A stray '%' elsewhere must not
+// prevent matching a credential. Never print decoded opaque input.
+function decodeForScan(value) {
+  return value.replace(/(?:%[0-9a-f]{2})+/gi, (run) => {
+    try {
+      return decodeURIComponent(run);
+    } catch {
+      return run.replace(/%([0-9a-f]{2})/gi, (_, byte) => String.fromCharCode(parseInt(byte, 16)));
+    }
+  });
+}
+
+function detectSecretInString(str) {
+  if (typeof str !== 'string' || !str || isEnvPlaceholder(str)) return null;
+  const decoded = decodeForScan(str);
+  for (const pat of SECRET_VALUE_PATTERNS) {
+    if (pat.re.test(str) || (str !== decoded && pat.re.test(decoded))) return pat.label;
+  }
+  return null;
+}
+
 export function redactDisplayValue(value) {
   if (typeof value !== 'string') return '[NON_STRING]';
-  if (isEnvPlaceholder(value)) return value;
-  let out = value;
-  // Scrub URL userinfo and query strings completely
-  out = out.replace(/([a-z][a-z0-9+.-]*:\/\/)[^/\s:@]+:[^/\s@]+@/gi, '$1[REDACTED]@');
-  out = out.replace(/([a-z][a-z0-9+.-]*:\/\/[^?\s#]+)\?[^\s#]*/gi, '$1?[REDACTED]');
-  // Scrub secret-like literals
-  for (const pat of SECRET_VALUE_PATTERNS) {
-    out = out.replace(new RegExp(pat.re.source, pat.re.flags.includes('g') ? pat.re.flags : `${pat.re.flags}g`), '[REDACTED]');
+  if (value.includes('://')) return sanitizeUrlForDisplay(value);
+  const decoded = decodeForScan(value);
+  if (decoded.includes('://') || detectSecretInString(value) ||
+      SENSITIVE_ASSIGNMENT_RE.test(decoded) || SENSITIVE_QUERY_PARAM_RE.test(decoded)) {
+    return '[REDACTED]';
   }
-  // Scrub --token=<value> style args
-  out = out.replace(
-    /(--?(?:api[_-]?key|token|access[_-]?token|secret|password|passwd|auth[_-]?token|client[_-]?secret)=)([^\s]+)/gi,
-    '$1[REDACTED]',
-  );
-  // Scrub Header: Bearer / Basic
-  out = out.replace(/((?:authorization|x-api-key|api-key|cookie|x-auth-token)\s*:\s*)([^\r\n]+)/gi, '$1[REDACTED]');
-  if (out.length > 96) {
-    return `${out.slice(0, 32)}...[TRUNCATED]`;
-  }
-  return out;
+  // Keep each untrusted label on a single terminal line, including in starters.
+  const out = value.replace(/[\x00-\x1f\x7f-\x9f\u2028-\u202e\u2066-\u2069]/g, '_');
+  return out.length > 96 ? out.slice(0, 32) + '...[TRUNCATED]' : out;
 }
 
 export function sanitizeUrlForDisplay(rawUrl) {
   if (typeof rawUrl !== 'string') return '[INVALID_URL]';
-  const trimmed = rawUrl.trim();
   try {
-    const u = new URL(trimmed);
-    const hasQuery = Boolean(u.search);
-    u.username = '';
-    u.password = '';
-    u.search = '';
-    u.hash = '';
-    const safePath = redactDisplayValue(u.pathname);
-    return redactDisplayValue(`${u.origin}${safePath}${hasQuery ? '?[REDACTED]' : ''}`);
+    const u = new URL(rawUrl);
+    const auth = u.username || u.password ? '[REDACTED]@' : '';
+    const host = detectSecretInString(u.host) ? '[REDACTED]' : u.host;
+    // Opaque path segments can be credentials even without a known prefix.
+    const route = /^\/(?:mcp|sse|events)?\/?$/i.test(u.pathname) ? u.pathname : '/[REDACTED]';
+    return u.protocol + '//' + auth + host + route +
+      (u.search ? '?[REDACTED]' : '') + (u.hash ? '#[REDACTED]' : '');
   } catch {
-    return redactDisplayValue(trimmed.split('?')[0]);
+    return '[INVALID_URL]';
   }
-}
-
-function detectSecretInString(str) {
-  if (typeof str !== 'string') return null;
-  const trimmed = str.trim();
-  if (!trimmed || isEnvPlaceholder(trimmed)) return null;
-  for (const pat of SECRET_VALUE_PATTERNS) {
-    if (pat.re.test(trimmed)) return pat.label;
-  }
-  return null;
 }
 
 function looksHardcodedEnvSecret(key, val) {
@@ -223,23 +254,14 @@ function looksHardcodedEnvSecret(key, val) {
   return null;
 }
 
-function isPinnedPackageSpec(spec) {
-  if (!spec || typeof spec !== 'string') return false;
-  if (spec.startsWith('-')) return true;
-  if (/@(latest|next|canary|beta|alpha|main|master|head)$/i.test(spec)) return false;
-  if (spec.startsWith('@')) {
-    const slashIdx = spec.indexOf('/');
-    if (slashIdx === -1) return false;
-    const atIdx = spec.indexOf('@', slashIdx + 1);
-    if (atIdx === -1) return false;
-    return /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(spec.slice(atIdx + 1));
+function isPinnedPackageSpec(spec, runner) {
+  if (!spec) return false;
+  if (runner === 'pipx' || runner === 'uvx') {
+    const pythonPin = /^[\w.-]+(?:\[[\w.,-]+\])?==\d+(?:\.\d+)*(?:(?:a|b|rc)\d+)?(?:\.post\d+)?(?:\.dev\d+)?(?:\+[\w.-]+)?$/i;
+    return pythonPin.test(spec) || (runner === 'uvx' && /^[\w.-]+@\d+(?:\.\d+)+$/.test(spec));
   }
-  if (spec.includes('==')) {
-    return /^\d+(?:\.\d+)+/.test(spec.split('==')[1] || '');
-  }
-  const atIdx = spec.indexOf('@');
-  if (atIdx <= 0) return false;
-  return /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(spec.slice(atIdx + 1));
+  // Match the entire registry spec. Git URLs, archives and ranges are not exact pins.
+  return /^(?:@[\w.-]+\/)?[\w.-]+@(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)(?:-[\w-]+(?:\.[\w-]+)*)?(?:\+[\w-]+(?:\.[\w-]+)*)?$/.test(spec);
 }
 
 function normalizeFsPath(rawPath) {
@@ -372,35 +394,74 @@ function splitShellTokens(cmdString) {
   return tokens;
 }
 
-function parseNpxInvocation(args) {
-  let hasYes = false;
-  let pkgArg = null;
-  for (let i = 0; i < args.length; i += 1) {
-    const a = args[i];
-    if (a === '--') {
-      pkgArg = args[i + 1] || null;
-      break;
-    }
-    if (a === '--yes' || a === '--yes=true' || a === '--yes=1' || /^-[a-z]*y[a-z]*$/i.test(a)) {
-      hasYes = true;
+// Read options only until this command's first operand or "--". Keep option
+// values separate so a flag-shaped value can never satisfy an isolation check.
+function readOptions(args, values, { start = 0, pairs, container = false } = {}) {
+  const options = [];
+  let i = start;
+  while (i < args.length) {
+    const token = args[i];
+    if (token === '--') return { options, index: i + 1, delimited: true };
+    if (container && /^seccomp[=:]unconfined$/i.test(token)) {
+      options.push({ flag: '--security-opt', value: token });
+      i++;
       continue;
     }
-    if (NPX_VALUE_FLAGS.has(a)) {
-      if (a === '-p' || a === '--package') {
-        pkgArg = args[i + 1] || pkgArg;
+    if (!token.startsWith('-') || token === '-') break;
+    i++;
+    if (token.startsWith('--')) {
+      const eq = token.indexOf('=');
+      const flag = eq < 0 ? token : token.slice(0, eq);
+      const pair = pairs?.has(flag);
+      const value = eq >= 0 ? token.slice(eq + 1) : pair || values.has(flag) ? args[i++] : undefined;
+      options.push({ flag, value, extra: pair ? args[i++] : undefined });
+      continue;
+    }
+    // In -itv/path:/work the first option taking a value ends the cluster.
+    for (let j = 1; j < token.length; j++) {
+      const flag = '-' + token[j];
+      if (values.has(flag) || token[j + 1] === '=') {
+        const tail = token.slice(j + 1);
+        options.push({ flag, value: tail ? tail.replace(/^=/, '') : args[i++] });
+        break;
       }
-      i += 1; // skip option value
-      continue;
-    }
-    if (a.startsWith('-')) {
-      continue;
-    }
-    if (!pkgArg) {
-      pkgArg = a;
-      break;
+      options.push({ flag });
     }
   }
-  return { hasYes, pkgArg };
+  return { options, index: i, delimited: false };
+}
+
+function parseRunnerInvocation(cmdBase, args) {
+  const runner = cmdBase.replace(/\.(?:cmd|exe)$/, '');
+  if (!['npx', 'npm', 'pnpm', 'yarn', 'bunx', 'uvx', 'pipx'].includes(runner)) return null;
+  const python = runner === 'uvx' || runner === 'pipx';
+  const values = new Set(python ? PY_RUNNER_VALUES : JS_RUNNER_VALUES);
+  if (['npx', 'yarn', 'bunx'].includes(runner)) values.add('-p');
+  if (runner === 'pnpm') values.delete('-c'); // dlx -c runs the command in a shell
+  let { options, index } = readOptions(args, values);
+  const subcommand = { npm: 'exec', pnpm: 'dlx', yarn: 'dlx', pipx: 'run' }[runner];
+  if (subcommand) {
+    if (args[index] !== subcommand) return null;
+    const rest = readOptions(args, values, { start: index + 1 });
+    options = options.concat(rest.options);
+    index = rest.index;
+  }
+  const primary = options.filter(({ flag }) => python
+    ? flag === '--from' || flag === '--spec'
+    : flag === '--package' || (flag === '-p' && values.has('-p')));
+  const specs = primary.length ? primary.map((opt) => opt.value) : [args[index]];
+  if (runner === 'uvx') {
+    for (const opt of options) if (opt.flag === '--with') specs.push(opt.value);
+  }
+  const badIndex = specs.findIndex((s) => !isPinnedPackageSpec(s, runner));
+  let hasYes = false;
+  if (runner === 'npm' || runner === 'npx') {
+    for (const { flag, value } of options) {
+      if (flag === '--yes' || flag === '-y') hasYes = value === undefined || /^(1|true)$/i.test(value);
+      if (flag === '--no-yes') hasYes = false;
+    }
+  }
+  return { runner, hasYes, unpinned: badIndex >= 0, pkgArg: specs[badIndex] };
 }
 
 function unwrapEnvCommand(command, args) {
@@ -634,12 +695,13 @@ function extractInlineTools(servers) {
 }
 
 function sanitizeIdentifier(name) {
+  if (name === '[REDACTED]') return name;
   return String(name).replace(/[^a-zA-Z0-9_-]/g, '_') || 'mcp_server';
 }
 
 export function generateSandboxSnippets(serverNames = []) {
   const names = serverNames.length > 0
-    ? serverNames.map((n) => sanitizeIdentifier(redactDisplayValue(String(n))))
+    ? serverNames.map((n) => sanitizeIdentifier(redactDisplayValue(n)))
     : ['mcp_server'];
   const listComment = names.join(', ');
   const seatbelt = [
@@ -724,8 +786,8 @@ export function analyzeMcpConfig(config, options = {}) {
     throw new Error('MCP config root must be a JSON object.');
   }
 
-  const maxTokens = Number.isFinite(options.maxTokens) && options.maxTokens > 0
-    ? Math.floor(options.maxTokens)
+  const maxTokens = Number.isSafeInteger(options.maxTokens) && options.maxTokens > 0
+    ? options.maxTokens
     : DEFAULT_MAX_TOKENS;
   const baseDir = options.baseDir || null;
   const strict = Boolean(options.strict);
@@ -736,7 +798,7 @@ export function analyzeMcpConfig(config, options = {}) {
   const findingKeys = new Set();
 
   const pushFinding = (f) => {
-    const safeMsg = f.alreadyRedacted ? f.message : redactDisplayValuePreservingProse(f.message);
+    const safeMsg = f.message;
     const dedupKey = `${f.severity}|${f.server}|${f.id}|${safeMsg}`;
     if (findingKeys.has(dedupKey)) return;
     findingKeys.add(dedupKey);
@@ -748,20 +810,6 @@ export function analyzeMcpConfig(config, options = {}) {
       remediation: f.remediation,
     });
   };
-
-  function redactDisplayValuePreservingProse(msg) {
-    if (typeof msg !== 'string') return '';
-    let out = msg;
-    out = out.replace(/([a-z][a-z0-9+.-]*:\/\/)[^/\s:@]+:[^/\s@]+@/gi, '$1[REDACTED]@');
-    for (const pat of SECRET_VALUE_PATTERNS) {
-      out = out.replace(new RegExp(pat.re.source, pat.re.flags.includes('g') ? pat.re.flags : `${pat.re.flags}g`), '[REDACTED]');
-    }
-    out = out.replace(
-      /(--?(?:api[_-]?key|token|access[_-]?token|secret|password|passwd|auth[_-]?token|client[_-]?secret)=)([^\s'"]+)/gi,
-      '$1[REDACTED]',
-    );
-    return out;
-  }
 
   function inspectArgsAndCommand(serverName, command, args, depth = 0) {
     if (depth > 4) return;
@@ -789,57 +837,19 @@ export function analyzeMcpConfig(config, options = {}) {
       }
     }
 
-    // Check unpinned package runners: npx, npm exec, pnpm dlx, yarn dlx, bunx, uvx, pipx
-    if (cmdBase === 'npx' || cmdBase === 'npx.cmd') {
-      const { hasYes, pkgArg } = parseNpxInvocation(effArgs);
-      const unpinned = !pkgArg || !isPinnedPackageSpec(pkgArg);
-      if (hasYes || unpinned) {
-        pushFinding({
-          id: 'UNPINNED_NPX_EXEC',
-          severity: hasYes && unpinned ? 'CRITICAL' : 'HIGH',
-          server: serverName,
-          alreadyRedacted: true,
-          message: `Dynamic npx execution detected (${hasYes ? 'auto-install -y/--yes; ' : ''}${unpinned ? `unpinned spec '${redactDisplayValue(pkgArg || '<missing>')}'` : 'pinned spec'}).`,
-          remediation: 'Install locally from a lockfile with integrity hashes, or pin an exact version (e.g. pkg@1.2.3) and drop -y in CI/prod.',
-        });
-      }
-    } else if (cmdBase === 'npm' && effArgs[0] === 'exec') {
-      const { hasYes, pkgArg } = parseNpxInvocation(effArgs.slice(1));
-      const unpinned = !pkgArg || !isPinnedPackageSpec(pkgArg);
-      if (hasYes || unpinned) {
-        pushFinding({
-          id: 'UNPINNED_NPX_EXEC',
-          severity: hasYes && unpinned ? 'CRITICAL' : 'HIGH',
-          server: serverName,
-          alreadyRedacted: true,
-          message: `Dynamic 'npm exec' detected (${hasYes ? 'auto-install -y/--yes; ' : ''}${unpinned ? `unpinned spec '${redactDisplayValue(pkgArg || '<missing>')}'` : 'pinned spec'}).`,
-          remediation: 'Install locally with exact pinned versions from package-lock.json.',
-        });
-      }
-    } else if ((cmdBase === 'pnpm' || cmdBase === 'yarn') && effArgs[0] === 'dlx') {
-      const { pkgArg } = parseNpxInvocation(effArgs.slice(1));
-      if (!pkgArg || !isPinnedPackageSpec(pkgArg)) {
-        pushFinding({
-          id: 'UNPINNED_NPX_EXEC',
-          severity: 'HIGH',
-          server: serverName,
-          alreadyRedacted: true,
-          message: `Unpinned '${cmdBase} dlx' execution detected ('${redactDisplayValue(pkgArg || '<missing>')}').`,
-          remediation: 'Pin exact package version or run from an immutable lockfile/container digest.',
-        });
-      }
-    } else if (cmdBase === 'bunx' || cmdBase === 'uvx' || cmdBase === 'pipx') {
-      const pkgArg = effArgs.find((a) => !a.startsWith('-') && a !== 'run');
-      if (!pkgArg || !isPinnedPackageSpec(pkgArg)) {
-        pushFinding({
-          id: 'UNPINNED_NPX_EXEC',
-          severity: 'HIGH',
-          server: serverName,
-          alreadyRedacted: true,
-          message: `Unpinned '${cmdBase}' execution detected ('${redactDisplayValue(pkgArg || '<missing>')}').`,
-          remediation: 'Pin exact package version or run inside an immutable container digest.',
-        });
-      }
+    const invocation = parseRunnerInvocation(cmdBase, effArgs);
+    if (invocation && (invocation.hasYes || invocation.unpinned)) {
+      const { runner, hasYes, unpinned, pkgArg } = invocation;
+      const name = runner === 'npm' ? 'npm exec' : ['pnpm', 'yarn'].includes(runner) ? runner + ' dlx' : runner;
+      pushFinding({
+        id: 'UNPINNED_NPX_EXEC',
+        severity: hasYes && unpinned ? 'CRITICAL' : 'HIGH',
+        server: serverName,
+        message: `Dynamic ${name} execution detected (${hasYes ? 'auto-install -y/--yes; ' : ''}${unpinned ? `unpinned spec '${redactDisplayValue(pkgArg || '<missing>')}'` : 'pinned spec'}).`,
+        remediation: runner === 'npx' || runner === 'npm'
+          ? 'Install locally from a lockfile with integrity hashes, or pin an exact version (e.g. pkg@1.2.3) and drop -y in CI/prod.'
+          : 'Pin exact package versions or run from an immutable lockfile/container digest.',
+      });
     }
 
     // Check args for secrets, unsafe flags, traversal, symlinks, broad roots
@@ -1424,9 +1434,9 @@ export function analyzeMcpConfig(config, options = {}) {
 
     if (url) {
       const safeUrl = sanitizeUrlForDisplay(url);
-      let urlForScan = url;
-      try { urlForScan = `${url}\n${decodeURIComponent(url)}`; } catch { /* keep raw url */ }
-      const urlSecretHit = detectSecretInString(urlForScan);
+      let parsedUrl;
+      try { parsedUrl = new URL(url); } catch { /* Keep scanning the raw value. */ }
+      const urlSecretHit = detectSecretInString(url);
       if (urlSecretHit) {
         pushFinding({
           id: 'SECRET_IN_URL',
@@ -1436,28 +1446,27 @@ export function analyzeMcpConfig(config, options = {}) {
           message: `Credential detected in remote MCP URL (${urlSecretHit}; ${safeUrl}).`,
           remediation: 'Remove credentials from URLs (userinfo, path segments, and query strings) and use scoped runtime headers.',
         });
-      } else if (/\b[a-z][a-z0-9+.-]*:\/\/[^/\s:@]+:[^/\s@]+@/i.test(url)) {
+      } else if (parsedUrl?.username || parsedUrl?.password) {
         pushFinding({
           id: 'SECRET_IN_URL',
           severity: 'CRITICAL',
           server: serverName,
           alreadyRedacted: true,
-          message: `Embedded Basic Auth credentials detected in remote MCP URL (${safeUrl}).`,
-          remediation: 'Remove user:pass from URLs and authenticate via short-lived scoped headers injected from a secret manager.',
+          message: `Embedded userinfo detected in remote MCP URL (${safeUrl}).`,
+          remediation: 'Remove userinfo from URLs and authenticate via short-lived scoped headers injected from a secret manager.',
         });
       }
-      const qIdx = url.indexOf('?');
-      if (qIdx !== -1 && SENSITIVE_QUERY_PARAM_RE.test(url.slice(qIdx + 1))) {
+      if (SENSITIVE_QUERY_PARAM_RE.test(decodeForScan(url))) {
         pushFinding({
           id: 'SECRET_IN_URL',
           severity: 'HIGH',
           server: serverName,
           alreadyRedacted: true,
-          message: `Credential-like query parameter detected in remote MCP URL (${safeUrl}).`,
+          message: `Credential-like URL parameter detected in remote MCP URL (${safeUrl}).`,
           remediation: 'Move tokens out of URL query strings (which leak into access logs) into Authorization headers.',
         });
       }
-      if (/^http:\/\//i.test(url) && !/^http:\/\/(localhost|127\.0\.0\.1|\[\:\:1\])(?::|\/|$)/i.test(url)) {
+      if (/^http:\/\//i.test(url) && !['localhost', '127.0.0.1', '[::1]'].includes(parsedUrl?.hostname)) {
         pushFinding({
           id: 'INSECURE_REMOTE_URL',
           severity: 'HIGH',
@@ -1467,7 +1476,7 @@ export function analyzeMcpConfig(config, options = {}) {
           remediation: 'Use HTTPS/TLS with short-lived scoped tokens; never pass secrets over plain HTTP.',
         });
       }
-      if (/0\.0\.0\.0/.test(url)) {
+      if (parsedUrl?.hostname === '0.0.0.0') {
         pushFinding({
           id: 'WILDCARD_BIND',
           severity: 'HIGH',
@@ -1641,7 +1650,9 @@ export function analyzeMcpConfig(config, options = {}) {
     });
   }
 
-  toolBreakdown.sort((a, b) => b.estimatedTokens - a.estimatedTokens || a.name.localeCompare(b.name));
+  toolBreakdown.sort((a, b) => b.estimatedTokens - a.estimatedTokens ||
+    compareText(a.name, b.name) || compareText(a.server, b.server) ||
+    b.bytes - a.bytes || b.descriptionChars - a.descriptionChars);
 
   const effectiveSchemaTokens = totalToolTokens > 0 ? totalToolTokens : configMetrics.tokens;
   const effectiveSchemaBytes = totalToolBytes > 0 ? totalToolBytes : configMetrics.bytes;
@@ -1673,11 +1684,7 @@ export function analyzeMcpConfig(config, options = {}) {
   findings.sort((a, b) => {
     const s = (SEVERITY_RANK[b.severity] ?? 0) - (SEVERITY_RANK[a.severity] ?? 0);
     if (s !== 0) return s;
-    const sv = a.server.localeCompare(b.server);
-    if (sv !== 0) return sv;
-    const id = a.id.localeCompare(b.id);
-    if (id !== 0) return id;
-    return a.message.localeCompare(b.message);
+    return compareText(a.server, b.server) || compareText(a.id, b.id) || compareText(a.message, b.message);
   });
 
   const counts = { CRITICAL: 0, HIGH: 0, MEDIUM: 0, LOW: 0, INFO: 0 };
@@ -1766,36 +1773,25 @@ export function formatTextReport(report) {
   return lines.join('\n');
 }
 
-function redactSecretsInText(msg) {
-  if (typeof msg !== 'string') return '';
-  let out = msg;
-  out = out.replace(/([a-z][a-z0-9+.-]*:\/\/)[^/\s:@]+:[^/\s@]+@/gi, '$1[REDACTED]@');
-  out = out.replace(/([a-z][a-z0-9+.-]*:\/\/[^?\s#]+)\?[^\s#]*/gi, '$1?[REDACTED]');
-  for (const pat of SECRET_VALUE_PATTERNS) {
-    out = out.replace(new RegExp(pat.re.source, pat.re.flags.includes('g') ? pat.re.flags : `${pat.re.flags}g`), '[REDACTED]');
-  }
-  out = out.replace(
-    /(--?(?:api[_-]?key|token|access[_-]?token|secret|password|passwd|auth[_-]?token|client[_-]?secret)=)([^\s'"]+)/gi,
-    '$1[REDACTED]',
-  );
-  return out;
-}
-
+// Native filesystem errors include paths and JSON errors may include input excerpts.
 function readJsonFailClosed(filePath, label) {
+  let stat;
+  try {
+    stat = fs.statSync(filePath);
+  } catch {
+    throw new Error(`Unable to read ${label} ([REDACTED]).`);
+  }
+  if (!stat.isFile()) throw new Error(`${label} path is not a regular file.`);
   let raw;
   try {
-    const stat = fs.statSync(filePath);
-    if (!stat.isFile()) {
-      throw new Error(`${label} path is not a regular file: ${redactDisplayValue(filePath)}`);
-    }
     raw = fs.readFileSync(filePath, 'utf8');
-  } catch (err) {
-    throw new Error(`Unable to read ${label} (${redactDisplayValue(filePath)}): ${redactSecretsInText(err.message)}`);
+  } catch {
+    throw new Error(`Unable to read ${label} ([REDACTED]).`);
   }
   try {
     return JSON.parse(raw);
-  } catch (err) {
-    throw new Error(`Malformed JSON in ${label} (${redactDisplayValue(filePath)}): ${redactSecretsInText(err.message)}`);
+  } catch {
+    throw new Error(`Malformed JSON in ${label} (input redacted).`);
   }
 }
 
@@ -1810,36 +1806,39 @@ export function parseCliArgs(argv) {
     help: false,
   };
 
+  let positionalOnly = false;
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
-    if (arg === '--help' || arg === '-h') {
+    if (!positionalOnly && arg === '--') {
+      positionalOnly = true;
+    } else if (!positionalOnly && (arg === '--help' || arg === '-h')) {
       opts.help = true;
-    } else if (arg === '--json') {
+    } else if (!positionalOnly && arg === '--json') {
       opts.json = true;
-    } else if (arg === '--strict') {
+    } else if (!positionalOnly && arg === '--strict') {
       opts.strict = true;
-    } else if (arg === '--schemas') {
-      if (i + 1 >= argv.length) throw new Error('--schemas requires a file path.');
-      opts.schemasPath = argv[i + 1];
-      i += 1;
-    } else if (arg === '--max-tokens') {
-      if (i + 1 >= argv.length) throw new Error('--max-tokens requires a positive integer.');
-      const parsed = Number(argv[i + 1]);
-      if (!Number.isInteger(parsed) || parsed <= 0) {
-        throw new Error(`Invalid --max-tokens value: ${redactDisplayValue(argv[i + 1])}`);
+    } else if (!positionalOnly && /^--(?:schemas|out-sandbox|max-tokens)(?:=|$)/.test(arg)) {
+      const eq = arg.indexOf('=');
+      const flag = eq < 0 ? arg : arg.slice(0, eq);
+      const value = eq < 0 ? argv[++i] : arg.slice(eq + 1);
+      if (flag === '--max-tokens') {
+        if (!/^[0-9]+$/.test(value) || !Number.isSafeInteger(Number(value)) || Number(value) <= 0) {
+          throw new Error('--max-tokens requires a positive, safe decimal integer.');
+        }
+        opts.maxTokens = Number(value);
+      } else {
+        if (!value?.trim() || (eq < 0 && value.startsWith('-'))) {
+          throw new Error(`${flag} requires a file path.`);
+        }
+        if (flag === '--schemas') opts.schemasPath = value;
+        else opts.outSandbox = value;
       }
-      opts.maxTokens = parsed;
-      i += 1;
-    } else if (arg === '--out-sandbox') {
-      if (i + 1 >= argv.length) throw new Error('--out-sandbox requires an output file path.');
-      opts.outSandbox = argv[i + 1];
-      i += 1;
-    } else if (arg.startsWith('-')) {
-      throw new Error(`Unknown option: ${redactDisplayValue(arg)}`);
-    } else if (!opts.configPath) {
+    } else if (!positionalOnly && arg.startsWith('-')) {
+      throw new Error('Unknown option [REDACTED]. Use --help for supported options.');
+    } else if (!opts.configPath && arg.trim()) {
       opts.configPath = arg;
     } else {
-      throw new Error(`Unexpected extra positional argument: ${redactDisplayValue(arg)}`);
+      throw new Error('Unexpected positional argument [REDACTED].');
     }
   }
   return opts;
@@ -1850,7 +1849,7 @@ export function runCli(argv = process.argv.slice(2)) {
   try {
     opts = parseCliArgs(argv);
   } catch (err) {
-    process.stderr.write(`Error: ${redactSecretsInText(err.message)}\n`);
+    process.stderr.write(`Error: ${err.message}\n`);
     return 2;
   }
 
@@ -1860,7 +1859,7 @@ export function runCli(argv = process.argv.slice(2)) {
       '',
       'Options:',
       '  --schemas <file>     Optional tool-schema JSON for per-turn token bloat report',
-      '  --max-tokens <N>     Per-turn schema token budget (default: 6000)',
+      '  --max-tokens <N>     Positive decimal schema token budget (default: 6000)',
       '  --strict             Fail (exit 1) on MEDIUM+ or bloated tool schemas',
       '  --json               Emit deterministic JSON report',
       '  --out-sandbox <file> Write generated macOS Seatbelt (.sb) starter profile',
@@ -1878,6 +1877,9 @@ export function runCli(argv = process.argv.slice(2)) {
     const schemaDoc = opts.schemasPath
       ? readJsonFailClosed(opts.schemasPath, 'tool schemas')
       : null;
+    if (opts.schemasPath && !Array.isArray(schemaDoc) && !isPlainObject(schemaDoc)) {
+      throw new Error('Tool schema JSON must be an array or object.');
+    }
     const report = analyzeMcpConfig(config, {
       schemaDoc,
       maxTokens: opts.maxTokens,
@@ -1886,7 +1888,11 @@ export function runCli(argv = process.argv.slice(2)) {
     });
 
     if (opts.outSandbox) {
-      fs.writeFileSync(opts.outSandbox, `${report.sandboxStarters.seatbelt}\n`, 'utf8');
+      try {
+        fs.writeFileSync(opts.outSandbox, `${report.sandboxStarters.seatbelt}\n`, 'utf8');
+      } catch {
+        throw new Error('Unable to write sandbox profile ([REDACTED]).');
+      }
     }
 
     if (opts.json) {
@@ -1896,7 +1902,7 @@ export function runCli(argv = process.argv.slice(2)) {
     }
     return report.summary.exitCode;
   } catch (err) {
-    process.stderr.write(`Error: ${redactSecretsInText(err.message)}\n`);
+    process.stderr.write(`Error: ${err.message}\n`);
     return 2;
   }
 }

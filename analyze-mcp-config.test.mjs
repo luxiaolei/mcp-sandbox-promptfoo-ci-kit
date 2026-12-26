@@ -1,7 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
@@ -11,7 +10,9 @@ import {
   estimateTokens,
   formatTextReport,
   generateSandboxSnippets,
+  parseCliArgs,
   redactDisplayValue,
+  sanitizeUrlForDisplay,
 } from './analyze-mcp-config.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -24,7 +25,7 @@ function runCliSubprocess(args) {
 }
 
 function withTempDir(fn) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mcp-audit-test-'));
+  const dir = fs.mkdtempSync(path.join(__dirname, '.mcp-audit-test-'));
   try {
     return fn(dir);
   } finally {
@@ -715,3 +716,144 @@ test('23. [P2-B2] Seatbelt ignores SBPL comments while catching filtered/multi-o
     assert.equal(report.findings.some((f) => f.server === 'dockerInnerCapArg' && f.id === 'WEAK_SANDBOX_CONFIG'), false);
   });
 });
+
+function auditCommand(command, args, options) {
+  return analyzeMcpConfig({ mcpServers: { demo: { command, args } } }, options);
+}
+
+function hasFinding(report, id) {
+  return report.findings.some((f) => f.id === id);
+}
+
+test('CLI accepts safe positive decimal budgets and rejects missing option values', () => {
+  for (const invalid of ['', ' ', '0', '-1', '1.5', '0x10', '1e3', ' 4', '4 ', '+1', 'NaN',
+    'Infinity', '9007199254740992', '9'.repeat(500), '--json']) {
+    assert.throws(() => parseCliArgs(['--max-tokens', invalid]), /--max-tokens/);
+    assert.throws(() => parseCliArgs(['--max-tokens=' + invalid]), /--max-tokens/);
+  }
+  for (const flag of ['--max-tokens', '--schemas', '--out-sandbox']) {
+    assert.throws(() => parseCliArgs(['cfg.json', flag]));
+    assert.throws(() => parseCliArgs(['cfg.json', flag, '--json']));
+    assert.throws(() => parseCliArgs([flag + '=']));
+  }
+  assert.equal(parseCliArgs(['--max-tokens', '9007199254740991']).maxTokens, Number.MAX_SAFE_INTEGER);
+  const parsed = parseCliArgs(['--schemas=tools.json', '--max-tokens=100', '--', '-demo.json']);
+  assert.equal(parsed.configPath, '-demo.json');
+  assert.equal(parsed.schemasPath, 'tools.json');
+  assert.equal(parsed.maxTokens, 100);
+  assert.equal(runCliSubprocess(['sample-mcp.json', '--max-tokens', '1e3']).status, 2);
+});
+
+test('CLI errors omit argument values, paths and malformed input excerpts', () => {
+  withTempDir((dir) => {
+    const marker = 'synthetic-private-marker';
+    const bad = path.join(dir, marker + '.json');
+    fs.writeFileSync(bad, marker + ' is not JSON');
+    for (const args of [[bad], [bad + '.missing'], ['--unknown=' + marker],
+      ['--max-tokens', marker], ['sample-mcp.json', marker],
+      ['sample-mcp.json', '--out-sandbox', path.join(bad, 'bad.sb')]]) {
+      const result = runCliSubprocess(args);
+      assert.equal(result.status, 2);
+      assert.equal(result.stdout, '');
+      assert.doesNotMatch(result.stderr, /synthetic-private-marker/);
+    }
+    fs.writeFileSync(bad, 'null');
+    assert.equal(runCliSubprocess(['sample-mcp.json', '--schemas', bad]).status, 2);
+  });
+});
+
+test('deep compact schemas count UTF-8 bytes without exhausting the call stack', () => {
+  const depth = 12000;
+  const json = '{"name":"深🧪","inputSchema":' + '{"items":['.repeat(depth) +
+    '{"__proto__":true,"constructor":"é"}' + ']}'.repeat(depth) + '}';
+  const tool = JSON.parse(json);
+  const bytes = Buffer.byteLength(json);
+  assert.deepEqual(estimateTokens(tool), { bytes, chars: json.length, tokens: Math.ceil(bytes / 4) });
+  const report = analyzeMcpConfig({}, { schemaDoc: [tool], strict: true });
+  assert.equal(report.summary.schemaBytes, bytes);
+  assert.equal(report.summary.exitCode, 1);
+});
+
+test('property: tied Unicode tool names and prototype keys are stable across input permutations', () => {
+  const entries = ['constructor', '__proto__', 'toString', 'ä', 'a', '漢'].map((key) =>
+    [key, { command: 'node', tools: [{ name: '🧪' }, { name: 'a' }] }]);
+  const audit = () => analyzeMcpConfig({ servers: Object.fromEntries(entries) }, {
+    schemaDoc: Object.fromEntries(entries.map(([key]) => [key, [{ name: '🧪' }]])),
+  });
+  const baseline = audit();
+  assert.equal(baseline.summary.serverCount, entries.length);
+  assert.equal(baseline.summary.toolCount, entries.length * 3);
+  assert.ok(baseline.servers.includes('__proto__'));
+  assert.deepEqual(baseline.tools.filter((t) => t.name === 'a').map((t) => t.server), baseline.servers);
+  for (let i = 0; i < entries.length; i += 1) {
+    entries.push(entries.shift());
+    assert.equal(JSON.stringify(audit()), JSON.stringify(baseline));
+  }
+});
+
+test('property: compact Unicode schema estimates match JSON serialization byte for byte', () => {
+  const alphabet = ['\u0000', 'é', '漢', '🧪', '"', '\\', '\ud800', 'e\u0301'];
+  let str = '';
+  for (let i = 0; i < 100; i += 1) {
+    str += alphabet[(i * 7) % alphabet.length];
+    const obj = { name: str, inputSchema: { [str]: [str, null, true, -i] } };
+    for (const value of [str, obj]) {
+      const serialized = typeof value === 'string' ? value : JSON.stringify(value);
+      const bytes = Buffer.byteLength(serialized);
+      assert.deepEqual(estimateTokens(value), { bytes, chars: serialized.length, tokens: Math.ceil(bytes / 4) });
+    }
+  }
+});
+
+
+test('registry and Python runners distinguish package selectors, options and commands', () => {
+  const pinned = [
+    ['npx', '--cache', '/tmp/cache', '-p@org/tool@1.2.3', '--', 'tool'],
+    ['npx', '--yes=false', '--package=tool@1.2.3-rc.1+build.2', 'tool'],
+    ['npm', '--registry', 'https://registry.invalid', 'exec', '--package', 'tool@1.2.3', '--', 'tool'],
+    ['npm', 'exec', '-w', 'example', '--', 'tool@1.2.3', '--yes'],
+    ['pnpm', '--dir', 'workspace', 'dlx', '--package=tool@1.0.0', 'tool'],
+    ['yarn', 'dlx', '-q', '-p', '@scope/tool@1.0.0', 'tool'],
+    ['bunx', '--bun', '--package', 'tool@1.0.0', 'alias'],
+    ['uvx', '--python', '3.12', '--from', 'demo[cli]==2.1.0', 'tool'],
+    ['uvx', '--index-url=https://index.invalid', 'tool@2.0.0'],
+    ['pipx', 'run', '--python', '3.10', '--spec=demo==1.2rc3', 'tool'],
+    ['pipx', 'run', '--pip-args', '--quiet', 'demo==1.2.3'],
+    ['C:\\tools\\npx.cmd', 'tool@1.2.3', '-y'],
+  ];
+  for (const [cmd, ...args] of pinned) {
+    assert.ok(!hasFinding(auditCommand(cmd, args), 'UNPINNED_NPX_EXEC'), cmd + ' ' + args.join(' '));
+  }
+  for (const [cmd, ...args] of [
+    ['npx', '-p', 'tool@latest', '--package', 'other@1.2.3', '--', 'tool@1.2.3'],
+    ['npm', 'exec', '--package=demo', '--', 'tool@1.0.0'],
+    ['pnpm', 'dlx', '--package', 'demo@^1', 'tool@1.0.0'],
+    ['uvx', '--with=other>=1', 'tool==1.2.3'],
+    ['uvx', '--from', 'demo==1.2.*', 'tool'],
+    ['pipx', 'run', '--spec=demo==1.2,!=1.3', 'tool'],
+    ['pipx', 'run', 'demo==1.2.3junk'],
+    ['npx', '--package'],
+    ['npx', '--', '-not-a-package'],
+  ]) {
+    assert.ok(hasFinding(auditCommand(cmd, args), 'UNPINNED_NPX_EXEC'), cmd + ' ' + args.join(' '));
+  }
+  assert.ok(!hasFinding(auditCommand('pipx', ['list']), 'UNPINNED_NPX_EXEC'));
+  assert.equal(auditCommand('npm', ['-y', 'exec', '--', 'demo']).summary.findingCounts.CRITICAL, 1);
+  assert.equal(auditCommand('npx', ['-qy', 'demo@1.2.3']).findings
+    .find((f) => f.id === 'UNPINNED_NPX_EXEC').severity, 'HIGH');
+});
+
+test('property: JS runner flags preserve exact-pin decisions for ranges, tarballs and git URLs', () => {
+  for (const [cmd, ...prefix] of [['npx'], ['npm', 'exec'], ['pnpm', 'dlx'], ['yarn', 'dlx'], ['bunx']]) {
+    for (const flags of [[], ['--registry', 'https://registry.invalid'], ['--cache=tmp', '--']]) {
+      for (const spec of ['tool@1.0.1', '@demo/tool@1.2.3-beta.1', 'tool@1.x', 'tool@~1.2.3',
+        'tool@>=1.2.3', 'tool@latest', './tool-1.2.3.tgz', 'https://example.invalid/a.tgz',
+        'git+https://example.invalid/org/repo.git@1.2.3', 'github:org/tool#v1.2.3']) {
+        const report = auditCommand(cmd, [...prefix, ...flags, spec, '--package', 'ignored']);
+        assert.equal(hasFinding(report, 'UNPINNED_NPX_EXEC'), !['tool@1.0.1', '@demo/tool@1.2.3-beta.1'].includes(spec),
+          cmd + ' ' + spec);
+      }
+    }
+  }
+});
+
