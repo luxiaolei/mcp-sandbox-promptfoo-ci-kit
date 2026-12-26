@@ -1,13 +1,12 @@
 #!/usr/bin/env node
 /**
  * Zero-dependency MCP config & tool-schema static analyzer.
- * Checks host-level execution risks, isolation gaps (local MCP servers running
- * outside /sandbox per claude.com 2026-11-25 docs), weak wrapper configs,
+ * Checks host-level execution risks, isolation gaps, weak wrapper configs,
  * secret leaks (env, headers, URLs, CLI args), symlink/traversal patterns,
  * and per-turn schema token bloat.
  *
  * Exit codes:
- *   0 - Clean (no CRITICAL/HIGH findings; under --max-tokens when --strict)
+ *   0 - No CRITICAL/HIGH findings. Strict also rejects MEDIUM and bloated tools.
  *   1 - Policy findings detected
  *   2 - Usage, file, or JSON parse error (fail-closed)
  */
@@ -642,56 +641,43 @@ function extractSandboxExecInner(args) {
 }
 
 function extractServers(config) {
-  if (isPlainObject(config.mcpServers)) return config.mcpServers;
-  if (isPlainObject(config.servers)) return config.servers;
-  return {};
+  const keys = ['mcpServers', 'servers'].filter((k) => Object.hasOwn(config, k));
+  if (!Object.keys(config).length) return {};
+  if (keys.length !== 1 || !isPlainObject(config[keys[0]])) {
+    throw new Error('Expected one server map: mcpServers or servers.');
+  }
+  return config[keys[0]];
 }
 
-function extractToolsFromSchemaDoc(schemaDoc) {
-  const tools = [];
-  if (Array.isArray(schemaDoc)) {
-    for (const t of schemaDoc) {
-      if (isPlainObject(t)) tools.push({ server: t.server || 'schemas', tool: t });
+function checkedTools(tools, server) {
+  if (!Array.isArray(tools)) throw new Error('Expected an array of tool definitions.');
+  return tools.map((tool) => {
+    if (!isPlainObject(tool) || typeof tool.name !== 'string' || !tool.name.trim()) {
+      throw new Error('Each tool definition must be an object with a nonempty name.');
     }
-    return tools;
+    return { server: server ?? tool.server ?? 'schemas', tool };
+  });
+}
+
+function extractToolsFromSchemaDoc(doc) {
+  if (Array.isArray(doc)) return checkedTools(doc);
+  if (!isPlainObject(doc) || !Object.keys(doc).length) {
+    throw new Error('Expected a tool array, a tools list or a server-to-tools map.');
   }
-  if (!isPlainObject(schemaDoc)) {
-    throw new Error('Tool schema JSON must be an array or object.');
+  if (Array.isArray(doc.tools)) return checkedTools(doc.tools, doc.server ?? 'schemas');
+  if (Array.isArray(doc.result?.tools) && Object.hasOwn(doc, 'jsonrpc')) {
+    return checkedTools(doc.result.tools, doc.server ?? 'schemas');
   }
-  if (Array.isArray(schemaDoc.tools)) {
-    for (const t of schemaDoc.tools) {
-      if (isPlainObject(t)) tools.push({ server: schemaDoc.server || 'schemas', tool: t });
-    }
-    return tools;
-  }
-  for (const [key, val] of Object.entries(schemaDoc)) {
-    if (Array.isArray(val)) {
-      for (const t of val) {
-        if (isPlainObject(t)) tools.push({ server: key, tool: t });
-      }
-    } else if (isPlainObject(val) && Array.isArray(val.tools)) {
-      for (const t of val.tools) {
-        if (isPlainObject(t)) tools.push({ server: key, tool: t });
-      }
-    }
-  }
-  return tools;
+  return Object.entries(doc).flatMap(([server, value]) =>
+    checkedTools(Array.isArray(value) ? value : value?.tools, server));
 }
 
 function extractInlineTools(servers) {
-  const tools = [];
-  for (const [serverName, def] of Object.entries(servers)) {
-    if (!isPlainObject(def)) continue;
-    const inline = Array.isArray(def.tools)
-      ? def.tools
-      : Array.isArray(def.toolSchemas)
-        ? def.toolSchemas
-        : [];
-    for (const t of inline) {
-      if (isPlainObject(t)) tools.push({ server: serverName, tool: t });
-    }
-  }
-  return tools;
+  return Object.entries(servers).flatMap(([name, def]) => {
+    if (!isPlainObject(def)) return [];
+    const key = Object.hasOwn(def, 'tools') ? 'tools' : 'toolSchemas';
+    return Object.hasOwn(def, key) ? checkedTools(def[key], name) : [];
+  });
 }
 
 function sanitizeIdentifier(name) {
@@ -706,7 +692,7 @@ export function generateSandboxSnippets(serverNames = []) {
   const listComment = names.join(', ');
   const seatbelt = [
     `;; macOS Seatbelt starter profile for local MCP servers: ${listComment}`,
-    `;; Local MCP servers run outside /sandbox (claude.com 2026-11-25 docs).`,
+    `;; Review paths and permissions before use. This template is not applied automatically.`,
     `;; WORKDIR is mounted READ-ONLY; use TMPDIR for scratch writes.`,
     `(version 1)`,
     `(deny default)`,
@@ -762,7 +748,7 @@ export function generateSandboxSnippets(serverNames = []) {
   ].join('\n');
 
   const docker = [
-    `# Hardened Docker stdio wrapper (zero ambient host access, pinned digest required)`,
+    `# Docker stdio example. WORKDIR is readable. Supply a real image digest.`,
     `docker run --rm -i \\`,
     `  --network=none \\`,
     `  --read-only \\`,
@@ -779,7 +765,7 @@ export function generateSandboxSnippets(serverNames = []) {
 }
 
 /**
- * Pure deterministic analysis of parsed MCP config and optional tool schema doc.
+ * Static analysis. Local symlinks and referenced Seatbelt profiles may affect the result.
  */
 export function analyzeMcpConfig(config, options = {}) {
   if (!isPlainObject(config)) {
@@ -881,7 +867,9 @@ export function analyzeMcpConfig(config, options = {}) {
         });
       } else {
         const flagMatch = arg.match(SECRET_ARG_FLAG_RE);
-        if (flagMatch && !isEnvPlaceholder(flagMatch[2]) && !PLACEHOLDER_VALUE_RE.test(flagMatch[2]) && flagMatch[2].length >= 8) {
+        const value = flagMatch && (flagMatch[2] ?? effArgs[i + 1]);
+        if (value && value.length >= 8 && !value.startsWith('-') &&
+            !isEnvPlaceholder(value) && !PLACEHOLDER_VALUE_RE.test(value)) {
           pushFinding({
             id: 'SECRET_IN_ARGS',
             severity: 'HIGH',
@@ -1068,7 +1056,7 @@ export function analyzeMcpConfig(config, options = {}) {
         severity: 'HIGH',
         server: serverName,
         alreadyRedacted: true,
-        message: `sandbox-exec policy (${sourceLabel}) allows unrestricted network access.`,
+        message: `sandbox-exec policy (${sourceLabel}) contains a network allow rule. Review its scope.`,
         remediation: 'Deny network-inbound, network-bind, and network-outbound unless explicitly scoped.',
       });
     }
@@ -1087,11 +1075,11 @@ export function analyzeMcpConfig(config, options = {}) {
   }
 
   function inspectSandboxWrapper(serverName, cmdBase, args) {
-    let weak = scanOuterWrapperArgs(serverName, args);
+    const dockerInfo = ['docker', 'podman'].includes(cmdBase) ? extractDockerInner(args) : null;
+    const outerArgs = dockerInfo ? args.slice(0, dockerInfo.outerEnd) : args;
+    let weak = scanOuterWrapperArgs(serverName, outerArgs);
 
-    if (cmdBase === 'docker' || cmdBase === 'podman') {
-      const dockerInfo = extractDockerInner(args);
-      const outerArgs = args.slice(0, dockerInfo.outerEnd);
+    if (dockerInfo) {
       const hasNetNone = outerArgs.some((a, i) => a === '--network=none' || a === '--net=none' || ((a === '--network' || a === '--net') && outerArgs[i + 1] === 'none'));
       const hasReadOnly = outerArgs.includes('--read-only');
       const hasCapDropAll = outerArgs.some((a, i) => a.toLowerCase() === '--cap-drop=all' || (a === '--cap-drop' && (outerArgs[i + 1] || '').toLowerCase() === 'all'));
@@ -1210,13 +1198,14 @@ export function analyzeMcpConfig(config, options = {}) {
       }
 
       const { image, innerCmd, innerArgs } = dockerInfo;
-      if (image && !image.includes('@sha256:') && (image.endsWith(':latest') || !image.includes(':'))) {
+      if (!image || !/^.+@sha256:[a-f0-9]{64}$/.test(image)) {
+        weak = true;
         pushFinding({
           id: 'UNPINNED_IMAGE_DIGEST',
           severity: 'MEDIUM',
           server: serverName,
           alreadyRedacted: true,
-          message: `Container image '${redactDisplayValue(image)}' is not pinned to an immutable @sha256 digest.`,
+          message: image ? 'Container image lacks a full SHA-256 digest.' : 'Could not identify a container run image.',
           remediation: 'Pin container images by SHA-256 digest (image@sha256:...).',
         });
       }
@@ -1311,40 +1300,31 @@ export function analyzeMcpConfig(config, options = {}) {
     } else if (cmdBase === 'sandbox-exec') {
       const pIdx = args.indexOf('-p');
       const fIdx = args.indexOf('-f');
-      if (pIdx === -1 && fIdx === -1) {
+      let policy = pIdx === -1 ? null : args[pIdx + 1];
+      if (fIdx !== -1) {
+        policy = null;
+        const file = args[fIdx + 1];
+        if (file && (path.isAbsolute(file) || baseDir)) {
+          try {
+            const resolved = path.resolve(baseDir || '.', file);
+            const st = fs.statSync(resolved);
+            if (st.isFile() && st.size <= 262144) policy = fs.readFileSync(resolved, 'utf8');
+          } catch {
+            // Report incomplete inspection below, without exposing the path.
+          }
+        }
+      }
+      if (!policy?.trim() || (pIdx !== -1 && fIdx !== -1)) {
         weak = true;
         pushFinding({
           id: 'WEAK_SANDBOX_CONFIG',
           severity: 'HIGH',
           server: serverName,
-          alreadyRedacted: true,
-          message: "sandbox-exec is missing both '-f <profile>' and '-p <policy>'.",
-          remediation: 'Supply a deny-default Seatbelt profile via -f mcp-server.sb.',
+          message: 'Unable to inspect a single nonempty sandbox-exec policy.',
+          remediation: 'Provide one inline -p policy or a readable -f profile of at most 256 KiB.',
         });
-      }
-      if (pIdx !== -1 && typeof args[pIdx + 1] === 'string') {
-        if (inspectSeatbeltPolicyText(serverName, args[pIdx + 1], 'inline -p')) {
-          weak = true;
-        }
-      }
-      if (fIdx !== -1 && typeof args[fIdx + 1] === 'string') {
-        const profArg = args[fIdx + 1];
-        const resolved = path.isAbsolute(profArg)
-          ? profArg
-          : (baseDir ? path.resolve(baseDir, profArg) : null);
-        if (resolved) {
-          try {
-            const st = fs.statSync(resolved);
-            if (st.isFile() && st.size <= 262144) {
-              const profContent = fs.readFileSync(resolved, 'utf8');
-              if (inspectSeatbeltPolicyText(serverName, profContent, redactDisplayValue(profArg))) {
-                weak = true;
-              }
-            }
-          } catch {
-            // Non-existent profile on scanning host is allowed for redacted configs.
-          }
-        }
+      } else if (inspectSeatbeltPolicyText(serverName, policy, pIdx !== -1 ? 'inline -p' : 'file -f')) {
+        weak = true;
       }
       const { innerCmd, innerArgs } = extractSandboxExecInner(args);
       if (innerCmd) {
@@ -1427,15 +1407,22 @@ export function analyzeMcpConfig(config, options = {}) {
     }
 
     const command = typeof def.command === 'string' ? def.command.trim() : '';
-    const args = Array.isArray(def.args) ? def.args.map((a) => String(a)) : [];
+    const args = def.args ?? [];
+    const url = typeof def.url === 'string' ? def.url.trim() : '';
+    if ((!command && !url) || (command && url) ||
+        (Object.hasOwn(def, 'args') && (!Array.isArray(def.args) || args.some((a) => typeof a !== 'string'))) ||
+        ['env', 'headers'].some((k) => Object.hasOwn(def, k) && !isPlainObject(def[k]))) {
+      throw new Error('Expected a command or URL, string array args and object env/headers.');
+    }
     const unwrapped = unwrapEnvCommand(command, args);
     const cmdBase = baseCommandName(unwrapped.command);
-    const url = typeof def.url === 'string' ? def.url.trim() : '';
 
     if (url) {
       const safeUrl = sanitizeUrlForDisplay(url);
       let parsedUrl;
-      try { parsedUrl = new URL(url); } catch { /* Keep scanning the raw value. */ }
+      try { parsedUrl = new URL(url); } catch {
+        throw new Error('Expected an absolute MCP server URL.');
+      }
       const urlSecretHit = detectSecretInString(url);
       if (urlSecretHit) {
         pushFinding({
@@ -1544,7 +1531,7 @@ export function analyzeMcpConfig(config, options = {}) {
           severity: 'HIGH',
           server: serverName,
           alreadyRedacted: true,
-          message: `Local stdio server invokes '${redactDisplayValue(cmdBase)}' directly without a Seatbelt/bwrap/Docker wrapper. Per claude.com (2026-11-25) /sandbox docs, local MCP servers run outside /sandbox.`,
+          message: `Local stdio server invokes '${redactDisplayValue(cmdBase)}' directly without a Seatbelt/bwrap/Docker wrapper.`,
           remediation: 'Wrap the server in sandbox-exec (.sb), bubblewrap (--unshare-all --new-session --clearenv), or Docker (--network=none --read-only --cap-drop=ALL).',
         });
         inspectArgsAndCommand(serverName, command, args, 0);
@@ -1622,7 +1609,7 @@ export function analyzeMcpConfig(config, options = {}) {
   // Schema token bloat analysis
   const configMetrics = estimateTokens(config);
   const inlineTools = extractInlineTools(servers);
-  const externalTools = options.schemaDoc ? extractToolsFromSchemaDoc(options.schemaDoc) : [];
+  const externalTools = options.schemaDoc == null ? [] : extractToolsFromSchemaDoc(options.schemaDoc);
   const allTools = [...inlineTools, ...externalTools];
 
   const toolBreakdown = [];
@@ -1654,16 +1641,13 @@ export function analyzeMcpConfig(config, options = {}) {
     compareText(a.name, b.name) || compareText(a.server, b.server) ||
     b.bytes - a.bytes || b.descriptionChars - a.descriptionChars);
 
-  const effectiveSchemaTokens = totalToolTokens > 0 ? totalToolTokens : configMetrics.tokens;
-  const effectiveSchemaBytes = totalToolBytes > 0 ? totalToolBytes : configMetrics.bytes;
-
   if (totalToolTokens > maxTokens) {
     pushFinding({
       id: 'SCHEMA_TOKEN_BLOAT',
       severity: totalToolTokens > maxTokens * 2 ? 'HIGH' : 'MEDIUM',
       server: 'schemas',
       alreadyRedacted: true,
-      message: `Estimated per-turn tool schema overhead is ${totalToolTokens} tokens (${totalToolBytes} bytes), exceeding budget ${maxTokens}. That adds ${((totalToolTokens * 10000) / 1_000_000).toFixed(2)}M input tokens per 10k turns.`,
+      message: `Estimated per-turn tool schema overhead is ${totalToolTokens} tokens (${totalToolBytes} bytes), exceeding budget ${maxTokens}. If sent every turn, that represents ${((totalToolTokens * 10000) / 1_000_000).toFixed(2)}M input tokens per 10k turns.`,
       remediation: 'Trim verbose descriptions, remove unused tools/enums, and split read-only vs write MCP profiles.',
     });
   }
@@ -1706,9 +1690,9 @@ export function analyzeMcpConfig(config, options = {}) {
       toolCount: allTools.length,
       configBytes: configMetrics.bytes,
       estimatedConfigTokens: configMetrics.tokens,
-      schemaBytes: effectiveSchemaBytes,
-      estimatedPerTurnSchemaTokens: effectiveSchemaTokens,
-      per10kTurnsMillionTokens: Number(((effectiveSchemaTokens * 10000) / 1_000_000).toFixed(2)),
+      schemaBytes: totalToolBytes,
+      estimatedPerTurnSchemaTokens: totalToolTokens,
+      per10kTurnsMillionTokens: Number(((totalToolTokens * 10000) / 1_000_000).toFixed(2)),
       maxTokenBudget: maxTokens,
       bloatedToolCount,
       envKeysFlagged: envPassSummary.length,
@@ -1756,15 +1740,15 @@ export function formatTextReport(report) {
 
   lines.push(
     '',
-    'Hardened Seatbelt Starter (macOS):',
+    'Seatbelt Starter (macOS):',
     '----------------------------------',
     report.sandboxStarters.seatbelt,
     '',
-    'Hardened bubblewrap Starter (Linux):',
+    'bubblewrap Starter (Linux):',
     '------------------------------------',
     report.sandboxStarters.bubblewrap,
     '',
-    'Hardened Docker Starter:',
+    'Docker Starter:',
     '------------------------',
     report.sandboxStarters.docker,
     '',
@@ -1784,7 +1768,7 @@ function readJsonFailClosed(filePath, label) {
   if (!stat.isFile()) throw new Error(`${label} path is not a regular file.`);
   let raw;
   try {
-    raw = fs.readFileSync(filePath, 'utf8');
+    raw = new TextDecoder('utf-8', { fatal: true }).decode(fs.readFileSync(filePath));
   } catch {
     throw new Error(`Unable to read ${label} ([REDACTED]).`);
   }
@@ -1862,7 +1846,7 @@ export function runCli(argv = process.argv.slice(2)) {
       '  --max-tokens <N>     Positive decimal schema token budget (default: 6000)',
       '  --strict             Fail (exit 1) on MEDIUM+ or bloated tool schemas',
       '  --json               Emit deterministic JSON report',
-      '  --out-sandbox <file> Write generated macOS Seatbelt (.sb) starter profile',
+      '  --out-sandbox <file> Create a new macOS Seatbelt (.sb) starter profile',
       '  -h, --help           Show this help',
       '',
       'Exit codes: 0=pass, 1=policy findings, 2=input/parse error',
@@ -1889,9 +1873,9 @@ export function runCli(argv = process.argv.slice(2)) {
 
     if (opts.outSandbox) {
       try {
-        fs.writeFileSync(opts.outSandbox, `${report.sandboxStarters.seatbelt}\n`, 'utf8');
+        fs.writeFileSync(opts.outSandbox, `${report.sandboxStarters.seatbelt}\n`, { flag: 'wx', mode: 0o600 });
       } catch {
-        throw new Error('Unable to write sandbox profile ([REDACTED]).');
+        throw new Error('Unable to write sandbox profile ([REDACTED]). Choose a new writable path.');
       }
     }
 

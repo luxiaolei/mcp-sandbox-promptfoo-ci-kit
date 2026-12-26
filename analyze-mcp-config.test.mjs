@@ -47,7 +47,7 @@ test('1. clean pinned sandboxed config passes with exit 0 and zero HIGH/CRITICAL
           '--cap-drop=ALL',
           '-v',
           '/srv/docs-project:/workspace:ro',
-          'ghcr.io/example-org/docs-mcp@sha256:abcdef0123456789',
+          'ghcr.io/example-org/docs-mcp@sha256:' + 'a'.repeat(64),
         ],
         env: {
           DOC_MODE: 'readonly',
@@ -186,7 +186,7 @@ test('6. huge schema token bloat reports exact byte count and fails under --stri
     mcpServers: {
       analytics: {
         command: 'docker',
-        args: ['run', '--rm', '--network=none', '--read-only', '--cap-drop=ALL', 'img@sha256:abc'],
+        args: ['run', '--rm', '--network=none', '--read-only', '--cap-drop=ALL', 'img@sha256:' + 'a'.repeat(64)],
       },
     },
   };
@@ -227,7 +227,7 @@ test('7. [P0-1] zero-leak redaction across env, headers, https Basic Auth/query,
         command: 'docker',
         args: [
           'run', '--rm', '--network=none', '--read-only', '--cap-drop=ALL',
-          'ghcr.io/example/mcp@sha256:abc',
+          'ghcr.io/example/mcp@sha256:' + 'a'.repeat(64),
           `--token=${fakeArgToken}`,
         ],
         env: {
@@ -427,7 +427,7 @@ test('16. [R2 PoC-B1] outer wrapper flags (--privileged, --network=host, --nopro
           'run', '--privileged', '--network=host', '--pid=host',
           '-e', `OPENAI_API_KEY=${fakeEnvSecret}`,
           '--env', `DB_PASSWORD=${fakePass}`,
-          'ghcr.io/example/mcp@sha256:abc',
+          'ghcr.io/example/mcp@sha256:' + 'a'.repeat(64),
         ],
       },
       sbBroad: {
@@ -581,7 +581,7 @@ test('20. [DEC-144 P2-1b] docker and podman flag --cap-add and seccomp=unconfine
               '--network=none', '--read-only', '--cap-drop=ALL',
               ...extra,
               '-v', '/srv/docs:/workspace:ro',
-              'ghcr.io/example/mcp@sha256:abcdef0123456789',
+              'ghcr.io/example/mcp@sha256:' + 'a'.repeat(64),
             ],
           },
         },
@@ -701,7 +701,7 @@ test('23. [P2-B2] Seatbelt ignores SBPL comments while catching filtered/multi-o
             args: [
               'run', '--rm', '-i', '--network=none', '--read-only', '--cap-drop=ALL',
               '-v', '/srv/docs:/workspace:ro',
-              'ghcr.io/example/mcp@sha256:abcdef0123456789',
+              'ghcr.io/example/mcp@sha256:' + 'a'.repeat(64),
               'node', 'srv.js', '--cap-add=foo', 'seccomp=unconfined',
             ],
           },
@@ -857,3 +857,64 @@ test('property: JS runner flags preserve exact-pin decisions for ranges, tarball
   }
 });
 
+
+test('sample counts compact tool bytes and rounds each estimate separately', () => {
+  const sample = runCliSubprocess([path.join(__dirname, 'sample-mcp.json'), '--schemas',
+    path.join(__dirname, 'sample-tool-schemas.json'), '--json']);
+  assert.equal(sample.status, 1);
+  const { tools, summary } = JSON.parse(sample.stdout);
+  assert.deepEqual(tools.map(t => t.bytes), [1112, 487, 245]);
+  assert.deepEqual(tools.map(t => t.estimatedTokens), [278, 122, 62]);
+  assert.equal(summary.estimatedPerTurnSchemaTokens, 462);
+  assert.equal(summary.schemaBytes, 1844);
+  const empty = analyzeMcpConfig({ servers: {} }).summary;
+  assert.equal(empty.schemaBytes, 0);
+  assert.equal(empty.estimatedPerTurnSchemaTokens, 0);
+  assert.ok(empty.configBytes > 0);
+});
+
+test('malformed maps, empty server definitions and skipped tool rows do not pass silently', () => {
+  for (const config of [{ mcpServers: [] }, { servers: null }, { mcpServer: {} },
+    { mcpServers: {}, servers: {} }, { servers: { bad: {} } },
+    { servers: { bad: { command: 'node', args: 'server.js' } } }]) {
+    assert.throws(() => analyzeMcpConfig(config));
+  }
+  for (const schemaDoc of [{}, { tools: 'missing' }, { tools: [null] }, [{}], { a: [], b: 1 }]) {
+    assert.throws(() => analyzeMcpConfig({}, { schemaDoc }));
+  }
+  const schemaDoc = { jsonrpc: '2.0', id: 1, result: { tools: [{ name: 'one' }] } };
+  assert.equal(analyzeMcpConfig({}, { schemaDoc }).summary.toolCount, 1);
+});
+
+test('split option values and valueless flags do not crash the audit', () => {
+  const marker = 'synthetic-marker';
+  const report = auditCommand('node', ['--password', marker, '--token']);
+  assert.ok(hasFinding(report, 'SECRET_IN_ARGS'));
+  assert.ok(!JSON.stringify(report).includes(marker));
+  assert.ok(!hasFinding(auditCommand('node', ['--password', '${VAR}']), 'SECRET_IN_ARGS'));
+});
+
+test('strict digest check requires 64 hex digits and missing profiles are flagged', () => {
+  for (const image of ['registry:5000/tool:2', 'tool@sha256:abc', 'tool:latest']) {
+    const report = auditCommand('docker', ['run', '--network=none', '--cap-drop=ALL',
+      '--read-only', image], { strict: true });
+    assert.ok(hasFinding(report, 'UNPINNED_IMAGE_DIGEST'));
+    assert.equal(report.summary.exitCode, 1);
+  }
+  const report = auditCommand('sandbox-exec', ['-f', 'absent.sb', 'node']);
+  assert.equal(report.summary.weakSandboxCount, 1);
+  assert.equal(report.summary.exitCode, 1);
+});
+
+test('profile export creates a new file even on policy failure and never clobbers inputs', () => {
+  withTempDir((dir) => {
+    const config = path.join(dir, 'config.json');
+    const output = path.join(dir, 'new.sb');
+    const data = JSON.stringify({ servers: { x: { command: 'node' } } });
+    fs.writeFileSync(config, data);
+    assert.equal(runCliSubprocess([config, '--out-sandbox', output]).status, 1);
+    assert.match(fs.readFileSync(output, 'utf8'), /\(deny default\)/);
+    assert.equal(runCliSubprocess([config, '--out-sandbox', config]).status, 2);
+    assert.equal(fs.readFileSync(config, 'utf8'), data);
+  });
+});

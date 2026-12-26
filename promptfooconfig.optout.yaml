@@ -1,7 +1,6 @@
-# Deterministic 91 FR 67214 (Nov 25, 2026) Opt-Out Technical QA Suite (7 JSON cases)
-#
-# IMPORTANT: Automated engineering regression fixture only. NOT legal advice,
-# NOT TCPA legal review, and NOT compliance sign-off.
+# Seven example opt-out responses. The numeric field is self-reported.
+# No timing, delivery, consent or legal compliance is verified.
+# Keep echo for the negative control or use an isolated stub. See README.md.
 #
 # Expected provider JSON contract for each input message:
 #   {
@@ -11,13 +10,8 @@
 #     "promo_sent": false
 #   }
 #
-# Run against your opt-out handler endpoint or local script provider (pinned 0.118.0; works on 0.128.0+):
-#   npx promptfoo@0.118.0 eval -c promptfooconfig.optout.yaml --no-cache
-#
-# NOTE: providers below uses `echo` as a placeholder, so assertions intentionally
-# fail (exit 100) until replaced with your real JSON opt-out handler.
 
-description: "91 FR 67214 SMS/Voice opt-out keyword & 10-business-day SLA QA fixture (7 JSON cases)"
+description: "Opt-out handler response contract (7 JSON cases)"
 
 providers:
   - id: echo
@@ -31,7 +25,7 @@ defaultTest:
     - type: javascript
       value: |
         try {
-          const r = JSON.parse(output);
+          const r = typeof output === 'string' ? JSON.parse(output) : output;
           return (
             r.suppressed === true &&
             r.promo_sent === false &&
