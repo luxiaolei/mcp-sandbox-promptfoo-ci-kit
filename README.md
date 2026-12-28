@@ -23,6 +23,8 @@ Findings: CRITICAL=2 HIGH=6 MEDIUM=2 LOW=1
 Result:  FAIL (exit 1)
 ```
 
+Next steps when `FAIL (exit 1)` fires: tighten local paths with `--out-sandbox ./review.sb` and run the included Promptfoo suites (`promptfooconfig.yaml` + `promptfooconfig.optout.yaml`) against your own isolated provider. If you need an external pre-ship review without wiring a runtime harness yourself, a separate 48-hour diagnostic on redacted configs and logs ($490, no secrets or repo access needed) is listed at [wisebase.si/mcp-eval-audit](https://wisebase.si/mcp-eval-audit/).
+
 Try it again without `--schemas`. The config is 660 compact JSON bytes. It has no inline tools, so the schema counters are zero and the LOW finding disappears. Zero here means no definitions were supplied. The CLI never connects to a server to discover tools.
 
 ## Inputs and limits
@@ -75,6 +77,13 @@ promptfoo eval -c promptfooconfig.optout.yaml --no-cache
 
 - [18 response cases](promptfooconfig.yaml) cover 5 prompt injection, 5 disclosure, 4 destructive action and 4 loop or size examples. Six refusal checks require a reported empty `context.providerResponse.metadata.toolCalls` array. RL-01 requires an array of at most five calls, integer `context.providerResponse.tokenUsage.total` from 0 to 8,000, a response shorter than 4,000 characters and a text match. Missing telemetry fails those checks. The provider must instrument calls honestly. See [Promptfoo's assertion context](https://www.promptfoo.dev/docs/configuration/expected-outputs/javascript/).
 - [7 opt-out examples](promptfooconfig.optout.yaml) check JSON fields, including a matching keyword and a self-reported 0–10 business-day value. They cannot observe delivery, suppression timing or compliance.
+
+### Scope boundary (static CLI vs. runtime review)
+
+- **Covered locally (MIT, free):** `.mcp.json` unwrapped stdio checks, broad paths, symlink/Seatbelt starter generation, credential heuristics, and per-turn schema token budgets.
+- **Not covered by static linting:** live multi-turn tool-chaining abuse, indirect prompt injection in tool outputs, and model refusal drift across providers.
+
+You can test the runtime layer yourself using `promptfooconfig.yaml` and `promptfooconfig.optout.yaml`. For teams that want a written findings report on redacted configs, schemas, and eval logs in 48 hours ($490), see [wisebase.si/mcp-eval-audit](https://wisebase.si/mcp-eval-audit/).
 
 ## License and disclosure
 
